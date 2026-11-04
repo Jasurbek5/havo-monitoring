@@ -16,6 +16,8 @@ class User(CreatedAtMixin, Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     telegram_id: Mapped[int] = mapped_column(BigInteger, unique=True, index=True)
+    username: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    full_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
     language: Mapped[str] = mapped_column(String(2), default="uz", server_default="uz")
 
     # Joriy tanlangan yoki aniqlangan hudud (boshqa joyga borganda o'zgaradi).

@@ -38,6 +38,14 @@ async def init_lite_db(engine: AsyncEngine, factory: async_sessionmaker[AsyncSes
                 await conn.execute(
                     text("ALTER TABLE users ADD COLUMN timezone VARCHAR(32) DEFAULT 'auto'")
                 )
+            if user_cols and "username" not in user_cols:
+                await conn.execute(
+                    text("ALTER TABLE users ADD COLUMN username VARCHAR(64)")
+                )
+            if user_cols and "full_name" not in user_cols:
+                await conn.execute(
+                    text("ALTER TABLE users ADD COLUMN full_name VARCHAR(128)")
+                )
         else:
             # PostgreSQL (Neon) ustunlarni xavfsiz qo'shish
             await conn.execute(text("ALTER TABLE districts ADD COLUMN IF NOT EXISTS name_en VARCHAR(100)"))
@@ -46,6 +54,8 @@ async def init_lite_db(engine: AsyncEngine, factory: async_sessionmaker[AsyncSes
             await conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS home_district_id INTEGER REFERENCES districts(id)"))
             await conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS digest_time VARCHAR(5) DEFAULT '07:00'"))
             await conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS timezone VARCHAR(32) DEFAULT 'auto'"))
+            await conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS username VARCHAR(64)"))
+            await conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS full_name VARCHAR(128)"))
 
     async with factory() as session:
         await seed_districts(session)

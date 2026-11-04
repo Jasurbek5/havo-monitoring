@@ -169,7 +169,30 @@ def _render_admin_html(users: list[User], tz: ZoneInfo) -> str:
         tz_str = html.escape(u.timezone or "auto")
         created_str = _format_dt(u.created_at, tz)
         lang_html = _lang_badge(u.language)
-        search_blob = f"{u.telegram_id} {cur_display.lower()} {home_display.lower()} {' '.join(saved_search_parts)} {tz_str.lower()}"
+
+        u_username = getattr(u, "username", None)
+        u_fullname = getattr(u, "full_name", None)
+
+        if u_username:
+            tg_url = f"https://t.me/{u_username}"
+            tg_display = f"@{html.escape(u_username)}"
+            tg_sub = f'<span style="font-size: 0.72rem; color: #64748b; margin-left: 3px;">({u.telegram_id})</span>'
+        else:
+            tg_url = f"tg://user?id={u.telegram_id}"
+            tg_display = f"{u.telegram_id}"
+            tg_sub = '<span style="font-size: 0.75rem; opacity: 0.7; margin-left: 2px;">↗</span>'
+
+        name_row = f'<div style="font-weight: 600; font-size: 0.85rem; color: #f1f5f9; margin-bottom: 2px;">{html.escape(u_fullname)}</div>' if u_fullname else ''
+        tg_cell = f"""
+        <div style="display: flex; flex-direction: column; gap: 2px; align-items: flex-start;">
+            {name_row}
+            <a href="{tg_url}" target="_blank" class="tg-id font-mono tg-link" title="Telegramda ochish">
+                <span>✈️ {tg_display}</span>{tg_sub}
+            </a>
+        </div>
+        """
+
+        search_blob = f"{u.telegram_id} {u_username or ''} {u_fullname or ''} {cur_display.lower()} {home_display.lower()} {' '.join(saved_search_parts)} {tz_str.lower()}"
 
         rows_html.append(f"""
         <tr data-status="{'active' if u.is_active else 'inactive'}"
@@ -177,7 +200,7 @@ def _render_admin_html(users: list[User], tz: ZoneInfo) -> str:
             data-search="{html.escape(search_blob)}">
             <td class="text-muted">{idx}</td>
             <td>
-                <span class="tg-id font-mono">{u.telegram_id}</span>
+                {tg_cell}
             </td>
             <td>{lang_html}</td>
             <td>{cur_html}</td>
@@ -458,6 +481,21 @@ def _render_admin_html(users: list[User], tz: ZoneInfo) -> str:
             border: 1px solid #334155;
             color: #38bdf8;
         }}
+        .tg-link {{
+            text-decoration: none;
+            display: inline-flex;
+            align-items: center;
+            gap: 0.35rem;
+            cursor: pointer;
+            transition: all 0.2s ease;
+        }}
+        .tg-link:hover {{
+            background: #1e293b;
+            border-color: #38bdf8;
+            color: #7dd3fc;
+            box-shadow: 0 0 10px rgba(56, 189, 248, 0.25);
+            transform: translateY(-1px);
+        }}
         .badge {{
             display: inline-flex;
             align-items: center;
@@ -711,6 +749,8 @@ async def admin_users_json(request: Request) -> JSONResponse:
         {
             "id": u.id,
             "telegram_id": u.telegram_id,
+            "username": getattr(u, "username", None),
+            "full_name": getattr(u, "full_name", None),
             "language": u.language,
             "is_active": u.is_active,
             "alert_enabled": u.alert_enabled,

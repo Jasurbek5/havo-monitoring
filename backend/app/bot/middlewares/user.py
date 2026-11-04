@@ -43,7 +43,12 @@ class UserMiddleware(BaseMiddleware):
                         language = "en"
                     else:
                         language = DEFAULT_LANG
-                    user = User(telegram_id=tg_user.id, language=language)
+                    user = User(
+                        telegram_id=tg_user.id,
+                        username=tg_user.username,
+                        full_name=tg_user.full_name,
+                        language=language,
+                    )
                     session.add(user)
                     try:
                         await session.commit()
@@ -51,8 +56,12 @@ class UserMiddleware(BaseMiddleware):
                         await session.rollback()
                         user = await session.scalar(select(User).where(User.telegram_id == tg_user.id))
 
-        if user is not None and not user.is_active:
-            user.is_active = True  # botni qayta ishga tushirdi: ogohlantirishlarni tiklaymiz
+        if user is not None:
+            if user.username != tg_user.username or user.full_name != tg_user.full_name:
+                user.username = tg_user.username
+                user.full_name = tg_user.full_name
+            if not user.is_active:
+                user.is_active = True  # botni qayta ishga tushirdi: ogohlantirishlarni tiklaymiz
 
         if user is not None:
             if user.language not in LANGS:
