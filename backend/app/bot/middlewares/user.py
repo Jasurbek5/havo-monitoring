@@ -62,6 +62,10 @@ class UserMiddleware(BaseMiddleware):
                 user.full_name = tg_user.full_name
             if not user.is_active:
                 user.is_active = True  # botni qayta ishga tushirdi: ogohlantirishlarni tiklaymiz
+            if user.district_id is None and user.home_district_id is not None:
+                user.district_id = user.home_district_id
+            elif user.home_district_id is None and user.district_id is not None:
+                user.home_district_id = user.district_id
 
         if user is not None:
             if user.language not in LANGS:

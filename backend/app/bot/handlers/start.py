@@ -17,6 +17,12 @@ router = Router(name="start")
 async def cmd_start(message: Message, state: FSMContext, user: User, lang: str) -> None:
     await safe_delete_message(message)
     await state.clear()
+
+    if user.district_id is None and user.home_district_id is not None:
+        user.district_id = user.home_district_id
+    elif user.district_id is not None and user.home_district_id is None:
+        user.home_district_id = user.district_id
+
     if user.district_id is None:
         # Yangi foydalanuvchi: avval til, keyin hudud
         await message.answer(t(lang, "choose_language"), reply_markup=language_kb())
@@ -32,6 +38,11 @@ async def on_language(call: CallbackQuery, user: User) -> None:
         return
 
     user.language = new_lang
+    if user.district_id is None and user.home_district_id is not None:
+        user.district_id = user.home_district_id
+    elif user.district_id is not None and user.home_district_id is None:
+        user.home_district_id = user.district_id
+
     await safe_delete_message(call.message)
     if user.district_id is None:
         await call.message.answer(t(new_lang, "welcome"))

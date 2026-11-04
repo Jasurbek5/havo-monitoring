@@ -248,6 +248,7 @@ async def set_district(
     user.district_id = district.id
     if is_first:
         user.home_district_id = district.id
+    await save_user_location(session, user.id, district.id, is_home=is_first)
 
     text = _district_feedback_text(user, district, lang, is_first)
     await safe_delete_message(call.message)
@@ -266,6 +267,9 @@ async def set_home_district(
         return
 
     user.home_district_id = district.id
+    if user.district_id is None:
+        user.district_id = district.id
+    await save_user_location(session, user.id, district.id, is_home=True)
     await safe_delete_message(call.message)
     await call.message.answer(
         t(lang, "home_district_set", name=district.name(lang)), reply_markup=main_menu_kb(lang)

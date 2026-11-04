@@ -4,11 +4,11 @@ PostgreSQL'da buni Alembic va `python -m app.db.seed` qiladi; SQLite'da migratsi
 Ikkalasi ham bir necha marta ishga tushirilsa xavfsiz.
 """
 
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.db.seed import seed_districts
-from app.models import Base
+from app.models import Base, User, UserLocation
 
 
 async def init_lite_db(engine: AsyncEngine, factory: async_sessionmaker[AsyncSession]) -> None:
@@ -59,16 +59,46 @@ async def init_lite_db(engine: AsyncEngine, factory: async_sessionmaker[AsyncSes
 
     async with factory() as session:
         await seed_districts(session)
-        # Eski avtomat Chilonzor biriktirilgan va birorta ham alohida saqlangan joyi bo'lmagan
-        # foydalanuvchilarning joylashuvini tozalaymiz (NULL qilamiz), shunda birinchi kirganda qidiruv chiqadi
+        # Oldingi deploylarda xatolik bilan NULL bo'lib qolgan foydalanuvchilarning joylashuvini tiklaymiz:
         chilonzor = await session.scalar(text("SELECT id FROM districts WHERE slug = 'chilonzor' LIMIT 1"))
         if chilonzor:
             await session.execute(
                 text(
-                    "UPDATE users SET district_id = NULL, home_district_id = NULL "
-                    "WHERE district_id = :cid AND home_district_id = :cid "
-                    "AND id NOT IN (SELECT DISTINCT user_id FROM user_locations)"
+                    "UPDATE users SET district_id = :cid, home_district_id = COALESCE(home_district_id, :cid) "
+                    "WHERE district_id IS NULL AND home_district_id IS NULL"
                 ),
                 {"cid": chilonzor},
             )
+            await session.execute(
+                text(
+                    "UPDATE users SET home_district_id = district_id WHERE home_district_id IS NULL AND district_id IS NOT NULL"
+                )
+            )
+            await session.execute(
+                text(
+                    "UPDATE users SET district_id = home_district_id WHERE district_id IS NULL AND home_district_id IS NOT NULL"
+                )
+            )
+            await session.commit()
+
+        # Saqlangan joyi (user_locations) bo'lmagan foydalanuvchilarning uy hududini avtomatik user_locations ga ham sinxronlash
+        users_without_saved = (
+            await session.scalars(
+                select(User).where(
+                    User.home_district_id.is_not(None),
+                    ~User.saved_locations.any(),
+                )
+            )
+        ).all()
+        for u in users_without_saved:
+            if u.home_district_id:
+                session.add(
+                    UserLocation(
+                        user_id=u.id,
+                        district_id=u.home_district_id,
+                        is_home=True,
+                        order=0,
+                    )
+                )
+        if users_without_saved:
             await session.commit()
