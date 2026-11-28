@@ -114,7 +114,7 @@ async def lifespan(app: FastAPI):
             try:
                 await bot.set_chat_menu_button(
                     menu_button=MenuButtonWebApp(
-                        text="📱 Mini App",
+                        text="App",  # Telegram Mini App menyu tugmasi matni
                         web_app=WebAppInfo(url=settings.miniapp_url),
                     )
                 )
