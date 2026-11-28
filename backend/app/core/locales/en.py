@@ -322,4 +322,12 @@ TEXTS: dict[str, str] = {
     "cmp_saved": "✅ Your report <b>#{id}</b> has been received. Thank you!",
     "cmp_error": "An error occurred while saving the report. Please try again later.",
     "cmp_session_expired": "Report session expired. Please start again.",
+    "status_new": "🆕 New",
+    "status_in_progress": "⏳ In progress",
+    "status_resolved": "✅ Resolved",
+    "cmp_admin_note_line": "\n💬 <b>Note:</b> {note}",
+    "cmp_status_updated": (
+        "📢 <b>Status of your report #{id} has been updated</b>\n"
+        "Status: <b>{status}</b>{note}"
+    ),
 }

@@ -322,4 +322,12 @@ TEXTS: dict[str, str] = {
     "cmp_saved": "✅ Murojaatingiz <b>№{id}</b> qabul qilindi. Rahmat!",
     "cmp_error": "Murojaatni saqlashda xatolik yuz berdi. Iltimos, keyinroq qayta urinib ko'ring.",
     "cmp_session_expired": "Murojaat ma'lumotlari topilmadi. Iltimos, qaytadan boshlang.",
+    "status_new": "🆕 Yangi",
+    "status_in_progress": "⏳ Ko'rib chiqilmoqda",
+    "status_resolved": "✅ Hal qilindi",
+    "cmp_admin_note_line": "\n💬 <b>Izoh:</b> {note}",
+    "cmp_status_updated": (
+        "📢 <b>Murojaatingiz №{id} holati yangilandi</b>\n"
+        "Holat: <b>{status}</b>{note}"
+    ),
 }

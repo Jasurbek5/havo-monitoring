@@ -46,6 +46,10 @@ async def init_lite_db(engine: AsyncEngine, factory: async_sessionmaker[AsyncSes
                 await conn.execute(
                     text("ALTER TABLE users ADD COLUMN full_name VARCHAR(128)")
                 )
+            if user_cols and "last_digest_date" not in user_cols:
+                await conn.execute(
+                    text("ALTER TABLE users ADD COLUMN last_digest_date VARCHAR(10)")
+                )
         else:
             # PostgreSQL (Neon) ustunlarni xavfsiz qo'shish
             await conn.execute(text("ALTER TABLE districts ADD COLUMN IF NOT EXISTS name_en VARCHAR(100)"))
@@ -56,6 +60,34 @@ async def init_lite_db(engine: AsyncEngine, factory: async_sessionmaker[AsyncSes
             await conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS timezone VARCHAR(32) DEFAULT 'auto'"))
             await conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS username VARCHAR(64)"))
             await conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS full_name VARCHAR(128)"))
+            await conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS last_digest_date VARCHAR(10)"))
+
+            # complaints.category CHECK cheklovida 'tree_cutting' yo'q bo'lsa xavfsiz yangilaymiz
+            pg_checks = (
+                await conn.execute(
+                    text(
+                        "SELECT conname, pg_get_constraintdef(oid) "
+                        "FROM pg_constraint "
+                        "WHERE conrelid = 'complaints'::regclass AND contype = 'c'"
+                    )
+                )
+            ).fetchall()
+            needs_cat_upgrade = False
+            old_cat_constraints: list[str] = []
+            for conname, condef in pg_checks:
+                if "category" in (condef or "") and "tree_cutting" not in (condef or ""):
+                    needs_cat_upgrade = True
+                    old_cat_constraints.append(conname)
+            if needs_cat_upgrade:
+                for conname in old_cat_constraints:
+                    safe_name = conname.replace('"', '""')
+                    await conn.execute(text(f'ALTER TABLE complaints DROP CONSTRAINT IF EXISTS "{safe_name}"'))
+                await conn.execute(
+                    text(
+                        "ALTER TABLE complaints ADD CONSTRAINT ck_complaints_complaintcategory "
+                        "CHECK (category IN ('burning', 'industrial', 'smoke_dust', 'transport', 'tree_cutting', 'other'))"
+                    )
+                )
 
     async with factory() as session:
         await seed_districts(session)

@@ -4,10 +4,10 @@ import asyncio
 import logging
 from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 
 from app.config import Settings
-from app.models import District
+from app.models import District, User
 from app.services.air_quality import ProviderError, cache_reading, fetch_air_quality, store_reading
 from app.services.alerts import update_alert_state
 from app.tasks.background import spawn
@@ -39,8 +39,17 @@ async def _fetch_all() -> dict[str, int]:
 
     async with task_context() as ctx, ctx.session_factory() as session:
         settings = ctx.settings
+        subscribed_subq = (
+            select(func.coalesce(User.home_district_id, User.district_id))
+            .where(
+                User.is_active.is_(True),
+                User.alert_enabled.is_(True),
+                or_(User.home_district_id.is_not(None), User.district_id.is_not(None)),
+            )
+        )
         stmt = select(District).where(
-            District.is_active.is_(True), District.poll_enabled.is_(True)
+            District.is_active.is_(True),
+            or_(District.poll_enabled.is_(True), District.id.in_(subscribed_subq)),
         )
         districts = list((await session.scalars(stmt)).all())
 

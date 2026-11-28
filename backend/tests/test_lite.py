@@ -176,6 +176,24 @@ def test_app_starts_in_lite_mode_with_only_sqlite(tmp_path, monkeypatch, provide
             api_resp = client.get("/admin/api/users", auth=("admin", "admin123"))
             assert api_resp.status_code == 200
             assert "total" in api_resp.json()
+
+            # Murojaatlar bo'limi ham himoyalangan va ishlaydi:
+            assert client.get("/admin/complaints").status_code == 401
+            cmp_page = client.get("/admin/complaints", auth=("admin", "admin123"))
+            assert cmp_page.status_code == 200
+            assert "Murojaatlar" in cmp_page.text
+            cmp_api = client.get("/admin/api/complaints", auth=("admin", "admin123"))
+            assert cmp_api.status_code == 200
+            assert cmp_api.json()["total"] == 0
+
+            # Hududlar va AQI bo'limi ham himoyalangan va ishlaydi:
+            assert client.get("/admin/air").status_code == 401
+            air_page = client.get("/admin/air", auth=("admin", "admin123"))
+            assert air_page.status_code == 200
+            assert "Hududlar va havo sifati" in air_page.text
+            air_api = client.get("/admin/api/air", auth=("admin", "admin123"))
+            assert air_api.status_code == 200
+            assert air_api.json()["total_districts"] == 25
     finally:
         get_settings.cache_clear()
         asyncio.run(dispose_engine())
@@ -191,3 +209,24 @@ def test_app_starts_in_lite_mode_with_only_sqlite(tmp_path, monkeypatch, provide
 def test_settings_lite_flag_defaults_to_off(lite):
     assert Settings(lite_mode=lite).lite_mode is lite
     assert Settings().lite_mode is False
+
+
+def test_settings_url_uses_render_external_url_fallback():
+    s_empty = Settings(webhook_base_url="", render_external_url="")
+    assert s_empty.base_url == ""
+    assert s_empty.miniapp_url == ""
+    assert s_empty.webhook_url == ""
+
+    s_render = Settings(webhook_base_url="", render_external_url="https://ekoradar.onrender.com/")
+    assert s_render.base_url == "https://ekoradar.onrender.com"
+    assert s_render.miniapp_url == "https://ekoradar.onrender.com/app"
+    assert s_render.webhook_url == "https://ekoradar.onrender.com/telegram/webhook"
+
+    s_custom = Settings(
+        webhook_base_url="https://api.ekoradar.uz/",
+        render_external_url="https://ekoradar.onrender.com",
+    )
+    assert s_custom.base_url == "https://api.ekoradar.uz"
+    assert s_custom.miniapp_url == "https://api.ekoradar.uz/app"
+    assert s_custom.webhook_url == "https://api.ekoradar.uz/telegram/webhook"
+

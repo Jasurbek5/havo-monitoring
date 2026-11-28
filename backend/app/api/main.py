@@ -33,12 +33,28 @@ from app.tasks.lite import run_lite_scheduler
 log = logging.getLogger("app")
 
 
-def _log_polling_result(task: asyncio.Task) -> None:
-    if task.cancelled():
-        return
-    exc = task.exception()
-    if exc is not None:
-        log.error("Bot polling to'xtadi: %r", exc, exc_info=exc)
+async def _run_polling_supervised(bot: Bot, dp: Dispatcher, allowed: list[str]) -> None:
+    """Render qayta deploy yoki tarmoq uzilishlarida polling o'lib qolmasligi uchun avtomatik qayta ulanadi."""
+    backoff = 3.0
+    while True:
+        try:
+            await dp.start_polling(
+                bot,
+                handle_signals=False,
+                allowed_updates=allowed,
+                close_bot_session=False,
+            )
+            return
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.warning(
+                "Bot polling uzildi (%r). %.0f soniyadan keyin qayta ulanadi...",
+                exc,
+                backoff,
+            )
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 1.5, 30.0)
 
 
 @asynccontextmanager
@@ -60,7 +76,8 @@ async def lifespan(app: FastAPI):
 
     if lite:
         await init_lite_db(get_engine(), get_session_factory())
-        log.info("Yengil rejim: SQLite, xotiradagi kesh, Celery o'rniga ichki jadval")
+        db_label = "SQLite" if settings.database_url.startswith("sqlite") else "PostgreSQL (Neon)"
+        log.info("Yengil rejim (%s): xotiradagi kesh, Celery o'rniga ichki jadval", db_label)
 
     if settings.bot_token:
         bot = create_bot(settings)
@@ -73,19 +90,23 @@ async def lifespan(app: FastAPI):
         )
         allowed = dp.resolve_used_update_types()
         if settings.bot_mode == "webhook":
-            if not settings.webhook_base_url or not settings.webhook_secret:
-                raise RuntimeError("Webhook rejimi uchun WEBHOOK_BASE_URL va WEBHOOK_SECRET kerak")
+            if not settings.base_url or not settings.webhook_secret:
+                raise RuntimeError(
+                    "Webhook rejimi uchun WEBHOOK_BASE_URL (yoki RENDER_EXTERNAL_URL) va WEBHOOK_SECRET kerak"
+                )
             await bot.set_webhook(
-                settings.webhook_url, secret_token=settings.webhook_secret, allowed_updates=allowed
+                settings.webhook_url,
+                secret_token=settings.webhook_secret,
+                allowed_updates=allowed,
+                drop_pending_updates=False,
             )
             log.info("Webhook o'rnatildi: %s", settings.webhook_url)
         else:
-            await bot.delete_webhook()
+            await bot.delete_webhook(drop_pending_updates=False)
             polling_task = asyncio.create_task(
-                dp.start_polling(bot, handle_signals=False, allowed_updates=allowed),
+                _run_polling_supervised(bot, dp, allowed),
                 name="bot-polling",
             )
-            polling_task.add_done_callback(_log_polling_result)
             log.info("Bot polling rejimida ishga tushdi")
 
         if settings.miniapp_url:

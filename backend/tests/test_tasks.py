@@ -1,5 +1,6 @@
 """Celery vazifalarining ichki (async) qismi: fayl asosidagi SQLite, soxta provayder va soxta bot."""
 
+from datetime import UTC, datetime
 import types
 
 import pytest_asyncio
@@ -72,6 +73,20 @@ async def test_fetch_all_polls_only_tashkent_districts_and_dedupes(task_env):
     assert len(await _logs(task_env.factory)) == 12
 
 
+async def test_fetch_all_also_polls_subscribed_regional_districts(task_env):
+    await _add_user(task_env.factory, 10, "samarqand", alert_enabled=True)
+    task_env.provider.reading = task_env.provider.reading.__class__(
+        aqi=165,
+        pm2_5=75.0,
+        pm10=88.0,
+        recorded_at=task_env.provider.reading.recorded_at,
+        source="fake",
+    )
+    result = await air_tasks._fetch_all()
+    assert result == {"stored": 13, "failed": 0, "alerts": 13}
+    assert task_env.provider.calls == 13
+
+
 async def test_fetch_all_survives_provider_failure(task_env):
     task_env.provider.fail = True
     result = await air_tasks._fetch_all()
@@ -140,23 +155,57 @@ async def test_blocked_users_are_deactivated(task_env):
 
 async def test_daily_digest_is_opt_in_and_localized(task_env):
     f = task_env.factory
-    await _add_user(f, 1, "chilonzor", lang="uz", daily_digest=True)
-    await _add_user(f, 2, "yunusobod", lang="ru", daily_digest=True)
+    await _add_user(f, 1, "chilonzor", lang="uz", daily_digest=True, digest_time="07:00")
+    await _add_user(f, 2, "yunusobod", lang="ru", daily_digest=True, digest_time="07:00")
     await _add_user(f, 3, "chilonzor", daily_digest=False)  # yoqmagan
     await _add_user(f, 4, "chilonzor", daily_digest=True, is_active=False)
 
-    result = await notify_tasks._send_daily_digest()
+    # 02:17 UTC = 07:17 Asia/Tashkent (kechikkan :00 ham qoplanadi)
+    tashkent_0717 = datetime(2026, 11, 28, 2, 17, tzinfo=UTC)
+    result = await notify_tasks._send_daily_digest(now_utc=tashkent_0717)
     assert result == {"sent": 2, "failed": 0, "blocked": 0}
     sent = {m.chat_id: m.text for m in task_env.fake.requests}
     assert set(sent) == {1, 2}
     assert "Xayrli tong" in sent[1] and "Доброе утро" in sent[2]
     assert task_env.provider.calls == 2  # har bir hudud uchun bitta so'rov
 
+    # Xuddi shu kuni 07:25 da qayta tekshirilganda dublikat ketmaydi
+    tashkent_0725 = datetime(2026, 11, 28, 2, 25, tzinfo=UTC)
+    second = await notify_tasks._send_daily_digest(now_utc=tashkent_0725)
+    assert second == {"sent": 0, "failed": 0, "blocked": 0}
+
+
+async def test_daily_digest_respects_user_timezone(task_env):
+    f = task_env.factory
+    # Asia/Tokyo (UTC+9): 22:10 UTC = ertangi 07:10 JST
+    await _add_user(f, 11, "chilonzor", lang="en", daily_digest=True, digest_time="07:00", timezone="Asia/Tokyo")
+    await _add_user(f, 12, "yunusobod", lang="uz", daily_digest=True, digest_time="07:00", timezone="Asia/Tashkent")
+
+    jst_0710 = datetime(2026, 11, 28, 22, 10, tzinfo=UTC)
+    result = await notify_tasks._send_daily_digest(now_utc=jst_0710)
+    assert result == {"sent": 1, "failed": 0, "blocked": 0}
+    sent_ids = [m.chat_id for m in task_env.fake.requests]
+    assert sent_ids == [11]
+
 
 async def test_daily_digest_skips_district_when_data_unavailable(task_env):
-    await _add_user(task_env.factory, 1, "chilonzor", daily_digest=True)
+    await _add_user(task_env.factory, 1, "chilonzor", daily_digest=True, digest_time="07:00")
     task_env.provider.fail = True
-    assert (await notify_tasks._send_daily_digest())["sent"] == 0
+    tashkent_0705 = datetime(2026, 11, 28, 2, 5, tzinfo=UTC)
+    assert (await notify_tasks._send_daily_digest(now_utc=tashkent_0705))["sent"] == 0
+
+
+async def test_daily_digest_respects_minutes(task_env):
+    await _add_user(task_env.factory, 21, "chilonzor", daily_digest=True, digest_time="07:30")
+
+    # 02:15 UTC = 07:15 Toshkent (hali 07:30 bo'lmagan -> yuborilmaydi)
+    early = await notify_tasks._send_daily_digest(now_utc=datetime(2026, 11, 28, 2, 15, tzinfo=UTC))
+    assert early == {"sent": 0, "failed": 0, "blocked": 0}
+
+    # 02:31 UTC = 07:31 Toshkent (07:30 dan keyingi oyna -> yuboriladi)
+    on_time = await notify_tasks._send_daily_digest(now_utc=datetime(2026, 11, 28, 2, 31, tzinfo=UTC))
+    assert on_time == {"sent": 1, "failed": 0, "blocked": 0}
+    assert [m.chat_id for m in task_env.fake.requests] == [21]
 
 
 # --- Celery sozlamalari ------------------------------------------------------

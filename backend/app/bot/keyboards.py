@@ -261,7 +261,7 @@ def timezone_kb(current_tz: str, lang: str) -> InlineKeyboardMarkup:
 
 
 def digest_time_kb(current_time: str, lang: str) -> InlineKeyboardMarkup:
-    times = ["06:00", "07:00", "08:00", "09:00", "10:00", "11:00"]
+    times = ["06:00", "06:30", "07:00", "07:30", "08:00", "08:30", "09:00", "10:00", "11:00"]
     buttons = []
     for tm in times:
         mark = "✓ " if tm == current_time else ""

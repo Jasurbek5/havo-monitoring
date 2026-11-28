@@ -86,7 +86,7 @@ async def fetch_hourly_forecast(
             params={
                 "latitude": lat,
                 "longitude": lon,
-                "hourly": "temperature_2m,weather_code,precipitation_probability",
+                "hourly": "temperature_2m,weather_code,precipitation_probability,is_day,uv_index",
                 "forecast_days": 2,
                 "timezone": "auto",
             },
@@ -98,6 +98,8 @@ async def fetch_hourly_forecast(
             temps = data.get("temperature_2m", [])
             codes = data.get("weather_code", [])
             pops = data.get("precipitation_probability", [])
+            is_days = data.get("is_day", [])
+            uv_vals = data.get("uv_index", [])
 
             now_local = datetime.now(local_tz)
             today_date = now_local.date()
@@ -113,6 +115,8 @@ async def fetch_hourly_forecast(
                 dt = datetime.fromisoformat(times[i])
                 wmo = int(codes[i]) if i < len(codes) else 0
                 emoji, cond_key = get_wmo_info(wmo)
+                item_is_day = bool(is_days[i]) if i < len(is_days) and is_days[i] is not None else (6 <= dt.hour < 20)
+                item_uv = round(float(uv_vals[i]), 1) if i < len(uv_vals) and uv_vals[i] is not None else None
                 result.append({
                     "time": dt.strftime("%H:%M"),
                     "temp": round(float(temps[i]), 1),
@@ -122,6 +126,8 @@ async def fetch_hourly_forecast(
                     "pop": int(pops[i]) if i < len(pops) and pops[i] is not None else 0,
                     "is_now": (i == start_idx),
                     "is_tomorrow": dt.date() > today_date,
+                    "is_day": item_is_day,
+                    "uv_index": item_uv,
                 })
     except Exception as exc:
         log.warning("Open-Meteo hourly xatosi: %r", exc)
@@ -152,6 +158,8 @@ async def fetch_hourly_forecast(
                         "pop": round(float(it.get("pop", 0)) * 100),
                         "is_now": (idx == 0),
                         "is_tomorrow": dt.date() > today_date,
+                        "is_day": 6 <= dt.hour < 20,
+                        "uv_index": None,
                     })
         except Exception as exc:
             log.warning("OWM hourly xatosi: %r", exc)
@@ -302,16 +310,42 @@ async def get_miniapp_full_data(
         weekly_formatted[0]["temp_min"] = today_min
         weekly_formatted[0]["temp_max"] = today_max
 
-    # UV indeksini baholash (soat va faslga qarab, agar API bermasa)
-    uv_val = 3
-    uv_cat = "O'rtacha" if lang == "uz" else ("Умеренный" if lang == "ru" else "Moderate")
-    now_hour = datetime.now(timezone(timedelta(seconds=tz_offset))).hour
-    if now_hour < 7 or now_hour > 19:
+    # UV indeksini aniqlash: Open-Meteo joriy/soatlik qiymati, yo'q bo'lsa soatga qarab zaxira
+    now_local_city = datetime.now(timezone(timedelta(seconds=tz_offset)))
+    now_hour = now_local_city.hour
+    raw_uv: float | None = weather.uv_index if weather and weather.uv_index is not None else None
+    if raw_uv is None and hourly:
+        for h in hourly:
+            if h.get("is_now") and h.get("uv_index") is not None:
+                raw_uv = float(h["uv_index"])
+                break
+
+    if raw_uv is not None:
+        uv_val = round(raw_uv, 1)
+    elif now_hour < 7 or now_hour > 19:
         uv_val = 0
-        uv_cat = "Past (0)" if lang == "uz" else ("Низкий (0)" if lang == "ru" else "Low (0)")
     elif 11 <= now_hour <= 15:
         uv_val = 5
-        uv_cat = "Yuqori (5)" if lang == "uz" else ("Высокий (5)" if lang == "ru" else "High (5)")
+    else:
+        uv_val = 3
+
+    uv_num = float(uv_val)
+    if uv_num < 3:
+        uv_cat = "Past" if lang == "uz" else ("Низкий" if lang == "ru" else "Low")
+    elif uv_num < 6:
+        uv_cat = "O'rtacha" if lang == "uz" else ("Умеренный" if lang == "ru" else "Moderate")
+    elif uv_num < 8:
+        uv_cat = "Yuqori" if lang == "uz" else ("Высокий" if lang == "ru" else "High")
+    else:
+        uv_cat = "Juda yuqori" if lang == "uz" else ("Очень высокий" if lang == "ru" else "Very High")
+
+    # Shaharning mahalliy vaqtiga qarab kunduz/tun holati
+    if weather and weather.is_day is not None:
+        hero_is_day = bool(weather.is_day)
+    elif weather and weather.sunrise and weather.sunset:
+        hero_is_day = weather.sunrise <= datetime.now(UTC) <= weather.sunset
+    else:
+        hero_is_day = 6 <= now_hour < 20
 
     # Ob-havo holati matni (til bo'yicha to'g'ri tarjima)
     emoji, cond_key = get_wmo_info(weather.weather_code if weather else 0)
@@ -328,7 +362,7 @@ async def get_miniapp_full_data(
         weather_code=weather.weather_code if weather else 0,
         humidity=weather.humidity if weather else 45,
         wind_speed=weather.wind_speed if weather else 2.5,
-        uv_index=uv_val,
+        uv_index=int(round(uv_num)),
         lang=lang,
     )
 
@@ -364,6 +398,7 @@ async def get_miniapp_full_data(
             "condition": cond_name,
             "emoji": weather.emoji if weather else "☀️",
             "weather_code": weather.weather_code if weather else 0,
+            "is_day": hero_is_day,
             "humidity": weather.humidity if weather else 45,
             "pressure_hpa": weather.pressure_hpa if weather else 1013,
             "pressure_mmhg": weather.pressure_mmhg if weather else 760,

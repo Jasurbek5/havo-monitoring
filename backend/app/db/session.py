@@ -49,7 +49,7 @@ def make_engine(url: str, *, null_pool: bool = False) -> AsyncEngine:
     if null_pool:
         kwargs["poolclass"] = NullPool
     elif not is_sqlite:
-        kwargs.update(pool_size=10, max_overflow=10, pool_pre_ping=True)
+        kwargs.update(pool_size=10, max_overflow=10, pool_pre_ping=True, pool_recycle=300)
     if is_sqlite:
         kwargs["connect_args"] = {"timeout": SQLITE_BUSY_TIMEOUT_SECONDS}
     engine = create_async_engine(url, **kwargs)

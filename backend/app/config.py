@@ -14,6 +14,7 @@ class Settings(BaseSettings):
     bot_token: str = ""
     bot_mode: Literal["polling", "webhook"] = "polling"
     webhook_base_url: str = ""
+    render_external_url: str = ""
     webhook_secret: str = ""
 
     # Yengil rejim (Docker, PostgreSQL va Redis'siz): SQLite fayl, xotiradagi kesh va FSM,
@@ -59,14 +60,17 @@ class Settings(BaseSettings):
         return ZoneInfo(self.timezone)
 
     @property
+    def base_url(self) -> str:
+        """Asosiy tashqi URL: WEBHOOK_BASE_URL bo'sh bo'lsa Render'ning RENDER_EXTERNAL_URL olinadi."""
+        return (self.webhook_base_url.strip() or self.render_external_url.strip()).rstrip("/")
+
+    @property
     def webhook_url(self) -> str:
-        return f"{self.webhook_base_url.rstrip('/')}/telegram/webhook"
+        return f"{self.base_url}/telegram/webhook" if self.base_url else ""
 
     @property
     def miniapp_url(self) -> str:
-        if self.webhook_base_url:
-            return f"{self.webhook_base_url.rstrip('/')}/app"
-        return ""
+        return f"{self.base_url}/app" if self.base_url else ""
 
 
 @lru_cache

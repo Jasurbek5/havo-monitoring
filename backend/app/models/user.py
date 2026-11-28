@@ -43,6 +43,8 @@ class User(CreatedAtMixin, Base):
     timezone: Mapped[str] = mapped_column(
         String(32), default="auto", server_default="auto"
     )
+    # Oxirgi marta ertalabki xabar yuborilgan mahalliy sana ("YYYY-MM-DD")
+    last_digest_date: Mapped[str | None] = mapped_column(String(10), nullable=True)
     # Bot bloklangan bo'lsa False; foydalanuvchi qaytib yozsa yana True bo'ladi.
     is_active: Mapped[bool] = mapped_column(default=True, server_default=sa_true())
 

@@ -60,20 +60,28 @@ async def _every(name: str, job: Callable[[], Awaitable[object]], interval: time
         target = datetime.now(UTC) + interval
 
 
-async def _hourly_digest(tz: tzinfo) -> None:
-    """Har soat boshida (:00) shu soat uchun belgilangan ertalabki xabarlarni yuboradi."""
+DIGEST_CHECK_INTERVAL_SECONDS = 60
+DIGEST_FIRST_CHECK_DELAY_SECONDS = 15
+
+
+async def _hourly_digest(_tz: tzinfo | None = None) -> None:
+    """Har daqiqada barcha faol obunachilar uchun o'z vaqt mintaqasida ertalabki xabarni tekshiradi.
+
+    Tanlangan HH:MM daqiqasida aniq ishlaydi, Render qayta ishga tushsa yoki uyqudan
+    uyg'onsa ham o'sha soat ichida yetkazib beradi; takror yuborish `users.last_digest_date`
+    orqali oldini olinadi.
+    """
+    await asyncio.sleep(DIGEST_FIRST_CHECK_DELAY_SECONDS)
     while True:
-        target = next_hourly_run(datetime.now(UTC))
-        await _sleep_until(target)
-        local_time = datetime.now(tz)
-        time_str = f"{local_time.hour:02d}:00"
-        await _run_job(f"notify.daily_digest:{time_str}", lambda: _send_daily_digest(time_str))
+        await _run_job("notify.daily_digest", lambda: _send_daily_digest(None))
+        await asyncio.sleep(DIGEST_CHECK_INTERVAL_SECONDS)
 
 
 async def run_lite_scheduler(settings: Settings) -> None:
     log.info(
-        "Yengil jadval ishga tushdi: havo har %d daqiqada, ertalabki xabarnoma soatbay tekshiriladi (%s)",
+        "Yengil jadval ishga tushdi: havo har %d daqiqada, ertalabki xabarnoma har %d soniyada tekshiriladi (%s)",
         settings.fetch_interval_minutes,
+        DIGEST_CHECK_INTERVAL_SECONDS,
         settings.timezone,
     )
     await asyncio.gather(

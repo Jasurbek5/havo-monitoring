@@ -1,21 +1,21 @@
 """Telegram Mini App API va HTML routeri."""
 
-from collections import defaultdict
-import html
+import hashlib
+import hmac
+import json
 import logging
+import urllib.parse
 from typing import Any
+from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings, get_settings
-from app.core.i18n import DEFAULT_LANG
-from app.core.memory_cache import get_memory_cache
 from app.db.session import get_session_factory
-from app.models import District, DistrictKind, User, UserLocation
+from app.models import District, DistrictKind, User
 from app.services.air_quality import build_provider
 from app.services.districts import (
     get_district,
@@ -25,7 +25,7 @@ from app.services.districts import (
     remove_user_location,
     save_user_location,
 )
-from app.services.geocoding import LocationResult, search_locations
+from app.services.geocoding import LocationResult, reverse_geocode, search_locations
 from app.services.miniapp import get_miniapp_full_data
 
 log = logging.getLogger(__name__)
@@ -33,18 +33,95 @@ log = logging.getLogger(__name__)
 miniapp_router = APIRouter(tags=["miniapp"])
 
 
+def verify_telegram_init_data(init_data: str, bot_token: str) -> dict[str, Any]:
+    """Telegram WebApp initData HMAC-SHA256 imzosini tekshiradi."""
+    parsed = dict(urllib.parse.parse_qsl(init_data, keep_blank_values=True))
+    received_hash = parsed.pop("hash", None)
+    if not received_hash:
+        raise ValueError("Missing hash in Telegram initData")
+
+    data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(parsed.items()))
+    secret_key = hmac.new(b"WebAppData", bot_token.encode("utf-8"), hashlib.sha256).digest()
+    expected_hash = hmac.new(
+        secret_key, data_check_string.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    if not hmac.compare_digest(expected_hash, received_hash):
+        raise ValueError("Invalid Telegram initData signature")
+
+    result: dict[str, Any] = dict(parsed)
+    if "user" in parsed:
+        result["user"] = json.loads(parsed["user"])
+    return result
+
+
+def resolve_miniapp_telegram_id(
+    request: Request,
+    explicit_telegram_id: int | None = None,
+    *,
+    required: bool = False,
+) -> int | None:
+    """Mini App so'rovlaridan foydalanuvchi telegram_id sini xavfsiz aniqlaydi.
+
+    BOT_TOKEN sozlangan bo'lsa, X-Telegram-Init-Data imzosi tekshiriladi va query/body
+    orqali kelgan tasdiqlanmagan telegram_id e'tiborga olinmaydi.
+    """
+    settings: Settings = getattr(request.app.state, "settings", None) or get_settings()
+    init_data = request.headers.get("X-Telegram-Init-Data", "").strip()
+
+    if init_data:
+        if settings.bot_token:
+            try:
+                verified = verify_telegram_init_data(init_data, settings.bot_token)
+                tg_user = verified.get("user") or {}
+                uid = tg_user.get("id")
+                if uid is None:
+                    raise ValueError("Missing user.id")
+                return int(uid)
+            except Exception as exc:
+                raise HTTPException(status_code=401, detail="Invalid Telegram initData") from exc
+
+        # Test/dev muhitida BOT_TOKEN bo'lmasa JSON user.id ni o'qiymiz
+        try:
+            parsed = dict(urllib.parse.parse_qsl(init_data, keep_blank_values=True))
+            if "user" in parsed:
+                uid = json.loads(parsed["user"]).get("id")
+                if uid is not None:
+                    return int(uid)
+        except Exception:
+            pass
+        if explicit_telegram_id is not None:
+            return explicit_telegram_id
+
+    if settings.bot_token:
+        if required:
+            raise HTTPException(status_code=401, detail="Telegram autentifikatsiyasi talab qilinadi")
+        return None
+
+    if required and explicit_telegram_id is None:
+        raise HTTPException(status_code=401, detail="telegram_id talab qilinadi")
+    return explicit_telegram_id
+
+
+def _normalize_lang(lang: str | None) -> str:
+    return lang if lang in ("uz", "ru", "en") else "uz"
+
+
 @miniapp_router.get("/api/miniapp/districts")
 async def get_miniapp_districts(
+    request: Request,
     lang: str = "uz",
     telegram_id: int | None = Query(default=None),
 ) -> JSONResponse:
-    """Mini App hudud tanlash modali uchun barcha hududlar ro'yxati (Oldindan kiritilganlar + Uy hududi)."""
+    """Mini App hudud tanlash modali uchun barcha hududlar ro'yxati."""
+    lang = _normalize_lang(lang)
+    tg_id = resolve_miniapp_telegram_id(request, telegram_id, required=False)
+
     async with get_session_factory()() as session:
         all_dists = await list_districts(session)
 
         home_district_info = None
-        if telegram_id:
-            user = await session.scalar(select(User).where(User.telegram_id == telegram_id))
+        if tg_id:
+            user = await session.scalar(select(User).where(User.telegram_id == tg_id))
             if user and user.home_district:
                 home_district_info = {
                     "id": user.home_district.id,
@@ -63,7 +140,6 @@ async def get_miniapp_districts(
             "lat": d.lat,
             "lon": d.lon,
         }
-        # Dinamik qidiruv orqali yaratilgan hududlar standart ro'yxatni ifloslantirmaydi
         if d.slug.startswith("loc-"):
             other_dists.append(item)
             continue
@@ -90,6 +166,7 @@ async def search_districts_global(
     lang: str = Query(default="uz"),
 ) -> JSONResponse:
     """Butun dunyo bo'ylab shaharlar va hududlarni qidirish (Global Geocoding)."""
+    lang = _normalize_lang(lang)
     settings: Settings = getattr(request.app.state, "settings", None) or get_settings()
     results = await search_locations(q, owm_api_key=settings.owm_api_key, limit=8)
 
@@ -120,12 +197,23 @@ class LocationSelectRequest(BaseModel):
     set_as_home: bool = False
 
 
+class CoordsSelectRequest(BaseModel):
+    lat: float
+    lon: float
+    telegram_id: int | None = None
+    set_as_home: bool = False
+
+
 @miniapp_router.post("/api/miniapp/select-location")
 async def select_location_district(
+    request: Request,
     body: LocationSelectRequest,
     lang: str = Query(default="uz"),
 ) -> JSONResponse:
     """Global qidiruvdan tanlangan joylashuvni District qilib olish yoki yaratish."""
+    lang = _normalize_lang(lang)
+    tg_id = resolve_miniapp_telegram_id(request, body.telegram_id, required=False)
+
     loc = LocationResult(
         name_uz=body.name_uz,
         name_ru=body.name_ru,
@@ -139,17 +227,17 @@ async def select_location_district(
         district = await get_or_create_district_by_location(session, loc)
 
         user = None
-        if body.telegram_id:
-            user = await session.scalar(select(User).where(User.telegram_id == body.telegram_id))
+        if tg_id:
+            user = await session.scalar(select(User).where(User.telegram_id == tg_id))
             if user:
                 user.district_id = district.id
-                if body.set_as_home:
+                if body.set_as_home or user.home_district_id is None:
                     user.home_district_id = district.id
                 await save_user_location(
                     session,
                     user.id,
                     district.id,
-                    is_home=body.set_as_home,
+                    is_home=(user.home_district_id == district.id),
                 )
                 await session.commit()
                 await session.refresh(user)
@@ -181,37 +269,94 @@ async def select_location_district(
         })
 
 
+@miniapp_router.post("/api/miniapp/select-coords")
+async def select_coords_district(
+    request: Request,
+    body: CoordsSelectRequest,
+    lang: str = Query(default="uz"),
+) -> JSONResponse:
+    """Mini App GPS koordinatalari orqali shahar/tumanni aniqlash va saqlash."""
+    lang = _normalize_lang(lang)
+    tg_id = resolve_miniapp_telegram_id(request, body.telegram_id, required=False)
+    settings: Settings = getattr(request.app.state, "settings", None) or get_settings()
+
+    loc = await reverse_geocode(body.lat, body.lon, settings.owm_api_key, lang=lang)
+    async with get_session_factory()() as session:
+        district = await get_or_create_district_by_location(session, loc)
+
+        user = None
+        if tg_id:
+            user = await session.scalar(select(User).where(User.telegram_id == tg_id))
+            if user:
+                user.district_id = district.id
+                if body.set_as_home or user.home_district_id is None:
+                    user.home_district_id = district.id
+                await save_user_location(
+                    session,
+                    user.id,
+                    district.id,
+                    is_home=(user.home_district_id == district.id),
+                )
+                await session.commit()
+                await session.refresh(user)
+
+        is_home = bool(user and user.home_district_id == district.id) or body.set_as_home
+        home_name = (
+            user.home_district.name(lang).split(",")[0].strip()
+            if (user and user.home_district)
+            else (district.name(lang).split(",")[0].strip() if body.set_as_home else "—")
+        )
+        return JSONResponse({
+            "ok": True,
+            "district": {
+                "id": district.id,
+                "name": district.name(lang),
+                "short_name": district.name(lang).split(",")[0].strip(),
+                "lat": district.lat,
+                "lon": district.lon,
+            },
+            "is_home": is_home,
+            "home_district_id": user.home_district_id if user else (district.id if body.set_as_home else None),
+            "home_district_name": home_name,
+        })
+
+
 @miniapp_router.get("/api/miniapp/data")
 async def get_miniapp_data(
     request: Request,
     district_id: int | None = Query(default=None),
     telegram_id: int | None = Query(default=None),
+    start_param: str | None = Query(default=None),
     lang: str = Query(default="uz"),
 ) -> JSONResponse:
     """Mini App uchun to'liq ma'lumotlar to'plami (Havo + Ob-havo + Soatlik + Haftalik)."""
     settings: Settings = getattr(request.app.state, "settings", None) or get_settings()
     redis = getattr(request.app.state, "redis", None) or (get_memory_cache() if settings.lite_mode else None)
     provider = build_provider(settings)
-
-    if lang not in ("uz", "ru", "en"):
-        lang = "uz"
+    lang = _normalize_lang(lang)
+    tg_id = resolve_miniapp_telegram_id(request, telegram_id, required=False)
 
     async with get_session_factory()() as session:
         target_district: District | None = None
 
         if district_id is not None:
             target_district = await get_district(session, district_id)
+        elif start_param:
+            raw_sp = start_param.strip()
+            sp_id = raw_sp[5:] if raw_sp.startswith("dist_") else raw_sp
+            if sp_id.isdigit():
+                target_district = await get_district(session, int(sp_id))
+            else:
+                target_district = await session.scalar(select(District).where(District.slug == raw_sp))
 
         user: User | None = None
-        if telegram_id is not None:
-            user = await session.scalar(select(User).where(User.telegram_id == telegram_id))
+        if tg_id is not None:
+            user = await session.scalar(select(User).where(User.telegram_id == tg_id))
             if target_district is None and user:
                 target_district = user.district or user.home_district
-            if user and not lang and user.language:
-                lang = user.language
 
         has_user_selected = bool(
-            district_id is not None or (user and (user.district_id or user.home_district_id))
+            district_id is not None or target_district is not None or (user and (user.district_id or user.home_district_id))
         )
 
         # Agar hali ham topilmasa, vaqtinchalik ko'rsatish uchun Toshkent/Chilonzor olamiz
@@ -225,7 +370,7 @@ async def get_miniapp_data(
         if target_district is None:
             raise HTTPException(status_code=404, detail="Hududlar topilmadi")
 
-        # Agar foydalanuvchi ma'lum bir hududni so'ragan bo'lsa va u DB da hali saqlanmagan bo'lsa, DB ga saqlaymiz
+        # Agar foydalanuvchi aniq hududni so'ragan bo'lsa, DB ga saqlaymiz
         if user and district_id is not None and user.district_id != target_district.id:
             user.district_id = target_district.id
             await session.commit()
@@ -262,23 +407,26 @@ async def get_miniapp_data(
 
 
 class LocationSaveRequest(BaseModel):
-    telegram_id: int
+    telegram_id: int | None = None
     district_id: int
     is_home: bool = False
     custom_name: str | None = None
 
 
 class LocationDeleteRequest(BaseModel):
-    telegram_id: int
+    telegram_id: int | None = None
     district_id: int
 
 
 @miniapp_router.post("/api/miniapp/locations/save")
-async def save_location_api(body: LocationSaveRequest) -> JSONResponse:
+async def save_location_api(request: Request, body: LocationSaveRequest) -> JSONResponse:
+    tg_id = resolve_miniapp_telegram_id(request, body.telegram_id, required=True)
+    assert tg_id is not None
+
     async with get_session_factory()() as session:
-        user = await session.scalar(select(User).where(User.telegram_id == body.telegram_id))
+        user = await session.scalar(select(User).where(User.telegram_id == tg_id))
         if user is None:
-            user = User(telegram_id=body.telegram_id)
+            user = User(telegram_id=tg_id)
             session.add(user)
             await session.commit()
             await session.refresh(user)
@@ -304,9 +452,12 @@ async def save_location_api(body: LocationSaveRequest) -> JSONResponse:
 
 
 @miniapp_router.post("/api/miniapp/locations/delete")
-async def delete_location_api(body: LocationDeleteRequest) -> JSONResponse:
+async def delete_location_api(request: Request, body: LocationDeleteRequest) -> JSONResponse:
+    tg_id = resolve_miniapp_telegram_id(request, body.telegram_id, required=True)
+    assert tg_id is not None
+
     async with get_session_factory()() as session:
-        user = await session.scalar(select(User).where(User.telegram_id == body.telegram_id))
+        user = await session.scalar(select(User).where(User.telegram_id == tg_id))
         if user is None:
             raise HTTPException(status_code=404, detail="Foydalanuvchi topilmadi")
 
@@ -321,7 +472,8 @@ async def delete_location_api(body: LocationDeleteRequest) -> JSONResponse:
 
 
 class UserSettingsUpdate(BaseModel):
-    telegram_id: int
+    telegram_id: int | None = None
+    language: str | None = None
     alert_enabled: bool | None = None
     daily_digest: bool | None = None
     digest_time: str | None = None
@@ -331,17 +483,47 @@ class UserSettingsUpdate(BaseModel):
     clear_home: bool = False
 
 
+def _validate_timezone(tz_val: str | None) -> str | None:
+    if tz_val is None:
+        return None
+    if tz_val == "auto":
+        return "auto"
+    try:
+        ZoneInfo(tz_val)
+        return tz_val
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail="Noto'g'ri vaqt mintaqasi") from exc
+
+
+def _validate_digest_time(time_val: str | None) -> str | None:
+    if time_val is None:
+        return None
+    parts = time_val.strip().split(":")
+    if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+        hh = int(parts[0])
+        mm = int(parts[1])
+        if 0 <= hh <= 23 and 0 <= mm <= 59:
+            return f"{hh:02d}:{mm:02d}"
+    raise HTTPException(status_code=422, detail="Noto'g'ri vaqt formati (HH:MM)")
+
+
 @miniapp_router.get("/api/miniapp/settings")
 async def get_user_settings(
-    telegram_id: int = Query(...),
+    request: Request,
+    telegram_id: int | None = Query(default=None),
     lang: str = Query(default="uz"),
 ) -> JSONResponse:
     """Foydalanuvchi sozlamalarini olish."""
+    lang = _normalize_lang(lang)
+    tg_id = resolve_miniapp_telegram_id(request, telegram_id, required=True)
+    assert tg_id is not None
+
     async with get_session_factory()() as session:
-        user = await session.scalar(select(User).where(User.telegram_id == telegram_id))
+        user = await session.scalar(select(User).where(User.telegram_id == tg_id))
         if not user:
             return JSONResponse({
-                "telegram_id": telegram_id,
+                "telegram_id": tg_id,
+                "language": lang,
                 "alert_enabled": True,
                 "daily_digest": False,
                 "digest_time": "07:00",
@@ -357,6 +539,7 @@ async def get_user_settings(
         dist_name = user.district.name(lang).split(",")[0].strip() if user.district else "—"
         return JSONResponse({
             "telegram_id": user.telegram_id,
+            "language": user.language or lang,
             "alert_enabled": user.alert_enabled,
             "daily_digest": user.daily_digest,
             "digest_time": user.digest_time or "07:00",
@@ -371,47 +554,63 @@ async def get_user_settings(
 
 @miniapp_router.post("/api/miniapp/settings")
 async def update_user_settings(
+    request: Request,
     body: UserSettingsUpdate,
     lang: str = Query(default="uz"),
 ) -> JSONResponse:
     """Foydalanuvchi sozlamalarini yangilash."""
+    lang = _normalize_lang(lang)
+    tg_id = resolve_miniapp_telegram_id(request, body.telegram_id, required=True)
+    assert tg_id is not None
+
+    valid_tz = _validate_timezone(body.timezone)
+    valid_digest_time = _validate_digest_time(body.digest_time)
+    valid_lang = _normalize_lang(body.language) if body.language is not None else lang
+
     async with get_session_factory()() as session:
-        user = await session.scalar(select(User).where(User.telegram_id == body.telegram_id))
+        user = await session.scalar(select(User).where(User.telegram_id == tg_id))
         if not user:
             user = User(
-                telegram_id=body.telegram_id,
-                language=lang,
+                telegram_id=tg_id,
+                language=valid_lang,
                 alert_enabled=body.alert_enabled if body.alert_enabled is not None else True,
                 daily_digest=body.daily_digest if body.daily_digest is not None else False,
-                digest_time=body.digest_time or "07:00",
-                timezone=body.timezone or "auto",
+                digest_time=valid_digest_time or "07:00",
+                timezone=valid_tz or "auto",
                 district_id=body.district_id,
+                home_district_id=body.home_district_id,
             )
             session.add(user)
         else:
+            if body.language in ("uz", "ru", "en"):
+                user.language = body.language
             if body.alert_enabled is not None:
                 user.alert_enabled = body.alert_enabled
             if body.daily_digest is not None:
                 user.daily_digest = body.daily_digest
-            if body.digest_time is not None:
-                user.digest_time = body.digest_time
-            if body.timezone is not None:
-                user.timezone = body.timezone
+            if valid_digest_time is not None:
+                user.digest_time = valid_digest_time
+            if valid_tz is not None:
+                user.timezone = valid_tz
             if body.district_id is not None:
                 user.district_id = body.district_id
             if body.clear_home:
                 user.home_district_id = None
             elif body.home_district_id is not None:
-                user.home_district_id = body.home_district_id
+                dist = await get_district(session, body.home_district_id)
+                if dist is not None:
+                    user.home_district_id = dist.id
+                    await save_user_location(session, user.id, dist.id, is_home=True)
 
         await session.commit()
-        user = await session.scalar(select(User).where(User.telegram_id == body.telegram_id))
+        user = await session.scalar(select(User).where(User.telegram_id == tg_id))
         home_name = user.home_district.name(lang).split(",")[0].strip() if (user and user.home_district) else "—"
         dist_name = user.district.name(lang).split(",")[0].strip() if (user and user.district) else "—"
         return JSONResponse({
             "ok": True,
             "settings": {
-                "telegram_id": user.telegram_id if user else body.telegram_id,
+                "telegram_id": user.telegram_id if user else tg_id,
+                "language": (user.language if user else valid_lang),
                 "alert_enabled": user.alert_enabled if user else True,
                 "daily_digest": user.daily_digest if user else False,
                 "digest_time": user.digest_time if user else "07:00",
@@ -421,7 +620,7 @@ async def update_user_settings(
                 "home_district_id": user.home_district_id if user else None,
                 "home_district_name": home_name,
                 "has_selected_location": bool(user and (user.district_id or user.home_district_id)),
-            }
+            },
         })
 
 
@@ -450,45 +649,48 @@ def _build_miniapp_html() -> str:
     <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🌤</text></svg>">
     <!-- Telegram WebApp SDK -->
     <script src="https://telegram.org/js/telegram-web-app.js"></script>
-    <!-- Tailwind CSS CDN -->
-    <script src="https://cdn.tailwindcss.com"></script>
-    <!-- Google Fonts: Inter / SF Pro style -->
+    <!-- Google Fonts: Plus Jakarta Sans (display=swap so text renders instantly) -->
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
 
-    <script>
-        tailwind.config = {
-            darkMode: 'class',
-            theme: {
-                extend: {
-                    fontFamily: {
-                        sans: ['"Plus Jakarta Sans"', 'system-ui', '-apple-system', 'sans-serif'],
-                    },
-                    colors: {
-                        ios: {
-                            blue: '#0284c7',
-                            card: 'rgba(255, 255, 255, 0.1)',
-                            cardDark: 'rgba(15, 23, 42, 0.55)',
-                            border: 'rgba(255, 255, 255, 0.15)',
-                        }
-                    }
-                }
-            }
-        }
-    </script>
-
     <style>
-        * {
+        :root {
+            --tg-safe-top: 0px;
+            --tg-safe-bottom: 0px;
+        }
+        *, *::before, *::after {
+            box-sizing: border-box;
+            border-width: 0;
+            border-style: solid;
+            border-color: rgba(255, 255, 255, 0.15);
             -webkit-tap-highlight-color: transparent;
             user-select: none;
         }
+        html { line-height: 1.5; -webkit-text-size-adjust: 100%; }
         body {
-            font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+            margin: 0;
+            font-family: 'Plus Jakarta Sans', system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
             transition: background 0.7s cubic-bezier(0.4, 0, 0.2, 1);
             min-height: 100vh;
             overflow-x: hidden;
+            padding-top: var(--tg-safe-top);
+            padding-bottom: calc(3rem + var(--tg-safe-bottom));
         }
+        h1, h2, h3, p { margin: 0; }
+        button, input, select {
+            font-family: inherit;
+            font-size: 100%;
+            color: inherit;
+            background-color: transparent;
+            margin: 0;
+            padding: 0;
+        }
+        button { cursor: pointer; }
+        input { user-select: text; -webkit-user-select: text; }
+        svg { display: block; vertical-align: middle; }
+
+        /* Glass & Theme Components */
         .glass-card {
             background: rgba(255, 255, 255, 0.12);
             backdrop-filter: blur(28px);
@@ -503,13 +705,9 @@ def _build_miniapp_html() -> str:
             -webkit-backdrop-filter: blur(16px);
             border: 1px solid rgba(255, 255, 255, 0.25);
         }
-        .hide-scrollbar::-webkit-scrollbar {
-            display: none;
-        }
-        .hide-scrollbar {
-            -ms-overflow-style: none;
-            scrollbar-width: none;
-        }
+        .hide-scrollbar::-webkit-scrollbar { display: none; }
+        .hide-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+
         /* Dynamic Weather Themes */
         .theme-clear-day {
             background: radial-gradient(circle at 50% 10%, #38bdf8 0%, #0284c7 45%, #0369a1 100%);
@@ -526,16 +724,450 @@ def _build_miniapp_html() -> str:
         .theme-fog {
             background: radial-gradient(circle at 50% 10%, #71717a 0%, #52525b 50%, #27272a 100%);
         }
+
+        /* Animations */
         @keyframes spin-once {
             from { transform: rotate(0deg); }
             to { transform: rotate(360deg); }
         }
-        .spin-anim {
-            animation: spin-once 0.6s ease-in-out;
+        @keyframes spin {
+            to { transform: rotate(360deg); }
+        }
+        @keyframes pulse {
+            50% { opacity: 0.5; }
+        }
+        .spin-anim { animation: spin-once 0.6s ease-in-out; }
+        .animate-spin { animation: spin 1s linear infinite; }
+        .animate-pulse { animation: pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite; }
+
+        /* Accessibility & Helpers */
+        .sr-only {
+            position: absolute;
+            width: 1px;
+            height: 1px;
+            padding: 0;
+            margin: -1px;
+            overflow: hidden;
+            clip: rect(0, 0, 0, 0);
+            white-space: nowrap;
+            border-width: 0;
+        }
+        .antialiased { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; }
+        .select-none { -webkit-user-select: none; user-select: none; }
+        .scroll-smooth { scroll-behavior: smooth; }
+        .cursor-pointer { cursor: pointer; }
+        .pointer-events-none { pointer-events: none; }
+
+        /* Layout & Positioning */
+        .fixed { position: fixed; }
+        .absolute { position: absolute; }
+        .relative { position: relative; }
+        .inset-0 { inset: 0; }
+        .top-1\/2 { top: 50%; }
+        .top-2\.5 { top: 0.625rem; }
+        .top-3 { top: 0.75rem; }
+        .-top-1 { top: -0.25rem; }
+        .-top-32 { top: -8rem; }
+        .right-0 { right: 0; }
+        .right-3 { right: 0.75rem; }
+        .left-1\/2 { left: 50%; }
+        .z-0 { z-index: 0; }
+        .z-10 { z-index: 10; }
+        .z-20 { z-index: 20; }
+        .z-50 { z-index: 50; }
+
+        /* Display & Flex / Grid */
+        .inline-block { display: inline-block; }
+        .flex { display: flex; }
+        .inline-flex { display: inline-flex; }
+        .grid { display: grid; }
+        .hidden { display: none !important; }
+        .flex-col { flex-direction: column; }
+        .flex-1 { flex: 1 1 0%; }
+        .flex-shrink-0 { flex-shrink: 0; }
+        .items-start { align-items: flex-start; }
+        .items-end { align-items: flex-end; }
+        .items-center { align-items: center; }
+        .items-baseline { align-items: baseline; }
+        .justify-center { justify-content: center; }
+        .justify-between { justify-content: space-between; }
+        .grid-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        .grid-cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+
+        /* Gaps */
+        .gap-0\.5 { gap: 0.125rem; }
+        .gap-1 { gap: 0.25rem; }
+        .gap-1\.5 { gap: 0.375rem; }
+        .gap-2 { gap: 0.5rem; }
+        .gap-2\.5 { gap: 0.625rem; }
+        .gap-3 { gap: 0.75rem; }
+        .gap-4 { gap: 1rem; }
+
+        /* Sizing */
+        .w-2 { width: 0.5rem; }
+        .w-2\.5 { width: 0.625rem; }
+        .w-3 { width: 0.75rem; }
+        .w-3\.5 { width: 0.875rem; }
+        .w-4 { width: 1rem; }
+        .w-5 { width: 1.25rem; }
+        .w-6 { width: 1.5rem; }
+        .w-7 { width: 1.75rem; }
+        .w-8 { width: 2rem; }
+        .w-10 { width: 2.5rem; }
+        .w-16 { width: 4rem; }
+        .w-20 { width: 5rem; }
+        .w-24 { width: 6rem; }
+        .w-32 { width: 8rem; }
+        .w-36 { width: 9rem; }
+        .w-96 { width: 24rem; }
+        .w-\[68px\] { width: 68px; }
+        .w-full { width: 100%; }
+        .max-w-\[50\%\] { max-width: 50%; }
+        .max-w-md { max-width: 28rem; }
+
+        .h-px { height: 1px; }
+        .h-1\.5 { height: 0.375rem; }
+        .h-2 { height: 0.5rem; }
+        .h-2\.5 { height: 0.625rem; }
+        .h-3 { height: 0.75rem; }
+        .h-3\.5 { height: 0.875rem; }
+        .h-4 { height: 1rem; }
+        .h-5 { height: 1.25rem; }
+        .h-6 { height: 1.5rem; }
+        .h-7 { height: 1.75rem; }
+        .h-8 { height: 2rem; }
+        .h-20 { height: 5rem; }
+        .h-24 { height: 6rem; }
+        .h-36 { height: 9rem; }
+        .h-96 { height: 24rem; }
+        .h-full { height: 100%; }
+        .max-h-\[85vh\] { max-height: 85vh; }
+        .max-h-\[88vh\] { max-height: 88vh; }
+
+        /* Spacing */
+        .mx-auto { margin-left: auto; margin-right: auto; }
+        .mx-3 { margin-left: 0.75rem; margin-right: 0.75rem; }
+        .my-0\.5 { margin-top: 0.125rem; margin-bottom: 0.125rem; }
+        .my-1 { margin-top: 0.25rem; margin-bottom: 0.25rem; }
+        .mt-0\.5 { margin-top: 0.125rem; }
+        .mt-1 { margin-top: 0.25rem; }
+        .mt-1\.5 { margin-top: 0.375rem; }
+        .mt-3 { margin-top: 0.75rem; }
+        .mr-2 { margin-right: 0.5rem; }
+        .mb-1 { margin-bottom: 0.25rem; }
+        .mb-1\.5 { margin-bottom: 0.375rem; }
+        .mb-2 { margin-bottom: 0.5rem; }
+        .mb-3 { margin-bottom: 0.75rem; }
+
+        .p-0 { padding: 0; }
+        .p-1 { padding: 0.25rem; }
+        .p-1\.5 { padding: 0.375rem; }
+        .p-2 { padding: 0.5rem; }
+        .p-2\.5 { padding: 0.625rem; }
+        .p-3 { padding: 0.75rem; }
+        .p-3\.5 { padding: 0.875rem; }
+        .p-4 { padding: 1rem; }
+        .p-5 { padding: 1.25rem; }
+        .px-1 { padding-left: 0.25rem; padding-right: 0.25rem; }
+        .px-1\.5 { padding-left: 0.375rem; padding-right: 0.375rem; }
+        .px-2 { padding-left: 0.5rem; padding-right: 0.5rem; }
+        .px-2\.5 { padding-left: 0.625rem; padding-right: 0.625rem; }
+        .px-3 { padding-left: 0.75rem; padding-right: 0.75rem; }
+        .px-3\.5 { padding-left: 0.875rem; padding-right: 0.875rem; }
+        .px-4 { padding-left: 1rem; padding-right: 1rem; }
+        .py-0\.5 { padding-top: 0.125rem; padding-bottom: 0.125rem; }
+        .py-1 { padding-top: 0.25rem; padding-bottom: 0.25rem; }
+        .py-1\.5 { padding-top: 0.375rem; padding-bottom: 0.375rem; }
+        .py-2 { padding-top: 0.5rem; padding-bottom: 0.5rem; }
+        .py-2\.5 { padding-top: 0.625rem; padding-bottom: 0.625rem; }
+        .py-3 { padding-top: 0.75rem; padding-bottom: 0.75rem; }
+        .py-8 { padding-top: 2rem; padding-bottom: 2rem; }
+        .pt-0\.5 { padding-top: 0.125rem; }
+        .pt-1 { padding-top: 0.25rem; }
+        .pt-2 { padding-top: 0.5rem; }
+        .pt-3 { padding-top: 0.75rem; }
+        .pr-3 { padding-right: 0.75rem; }
+        .pr-9 { padding-right: 2.25rem; }
+        .pb-1 { padding-bottom: 0.25rem; }
+        .pb-1\.5 { padding-bottom: 0.375rem; }
+        .pb-2 { padding-bottom: 0.5rem; }
+        .pb-3 { padding-bottom: 0.75rem; }
+
+        /* Overflow */
+        .overflow-hidden { overflow: hidden; }
+        .overflow-visible { overflow: visible; }
+        .overflow-x-auto { overflow-x: auto; }
+        .overflow-y-auto { overflow-y: auto; }
+
+        /* Typography */
+        .font-sans { font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif; }
+        .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+        .text-\[8px\] { font-size: 8px; line-height: 1.2; }
+        .text-\[9px\] { font-size: 9px; line-height: 1.25; }
+        .text-\[10px\] { font-size: 10px; line-height: 1.3; }
+        .text-\[11px\] { font-size: 11px; line-height: 1.35; }
+        .text-xs { font-size: 0.75rem; line-height: 1rem; }
+        .text-sm { font-size: 0.875rem; line-height: 1.25rem; }
+        .text-base { font-size: 1rem; line-height: 1.5rem; }
+        .text-xl { font-size: 1.25rem; line-height: 1.75rem; }
+        .text-2xl { font-size: 1.5rem; line-height: 2rem; }
+        .text-4xl { font-size: 2.25rem; line-height: 2.5rem; }
+        .text-5xl { font-size: 3rem; line-height: 1; }
+        .text-7xl { font-size: 4.5rem; line-height: 1; }
+        .font-normal { font-weight: 400; }
+        .font-medium { font-weight: 500; }
+        .font-semibold { font-weight: 600; }
+        .font-bold { font-weight: 700; }
+        .font-extrabold { font-weight: 800; }
+        .font-black { font-weight: 900; }
+        .uppercase { text-transform: uppercase; }
+        .tracking-tight { letter-spacing: -0.025em; }
+        .tracking-wide { letter-spacing: 0.025em; }
+        .tracking-wider { letter-spacing: 0.05em; }
+        .leading-tight { line-height: 1.25; }
+        .leading-snug { line-height: 1.375; }
+        .leading-relaxed { line-height: 1.625; }
+        .text-left { text-align: left; }
+        .text-center { text-align: center; }
+        .text-right { text-align: right; }
+        .truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+        /* Text Colors */
+        .text-white { color: #ffffff; }
+        .text-white\/30 { color: rgba(255, 255, 255, 0.30); }
+        .text-white\/40 { color: rgba(255, 255, 255, 0.40); }
+        .text-white\/45 { color: rgba(255, 255, 255, 0.45); }
+        .text-white\/50 { color: rgba(255, 255, 255, 0.50); }
+        .text-white\/60 { color: rgba(255, 255, 255, 0.60); }
+        .text-white\/70 { color: rgba(255, 255, 255, 0.70); }
+        .text-white\/80 { color: rgba(255, 255, 255, 0.80); }
+        .text-white\/85 { color: rgba(255, 255, 255, 0.85); }
+        .text-white\/90 { color: rgba(255, 255, 255, 0.90); }
+        .text-sky-200 { color: #bae6fd; }
+        .text-sky-300 { color: #7dd3fc; }
+        .text-sky-400 { color: #38bdf8; }
+        .text-cyan-300 { color: #67e8f9; }
+        .text-emerald-300 { color: #6ee7b7; }
+        .text-emerald-400 { color: #34d399; }
+        .text-amber-200 { color: #fde68a; }
+        .text-amber-200\/80 { color: rgba(253, 230, 138, 0.80); }
+        .text-amber-300 { color: #fcd34d; }
+        .text-amber-400 { color: #fbbf24; }
+        .text-violet-300 { color: #c4b5fd; }
+        .text-rose-100 { color: #ffe4e6; }
+        .text-rose-400 { color: #fb7185; }
+        .placeholder-white\/40::placeholder { color: rgba(255, 255, 255, 0.40); }
+        .hover\:text-white:hover { color: #ffffff; }
+        .hover\:text-red-300:hover { color: #fca5a5; }
+
+        /* Background Colors & Gradients */
+        .bg-white { background-color: #ffffff; }
+        .bg-white\/5 { background-color: rgba(255, 255, 255, 0.05); }
+        .bg-white\/10 { background-color: rgba(255, 255, 255, 0.10); }
+        .bg-white\/15 { background-color: rgba(255, 255, 255, 0.15); }
+        .bg-white\/20 { background-color: rgba(255, 255, 255, 0.20); }
+        .bg-white\/25 { background-color: rgba(255, 255, 255, 0.25); }
+        .bg-white\/35 { background-color: rgba(255, 255, 255, 0.35); }
+        .bg-black\/15 { background-color: rgba(0, 0, 0, 0.15); }
+        .bg-black\/60 { background-color: rgba(0, 0, 0, 0.60); }
+        .bg-slate-800 { background-color: #1e293b; }
+        .bg-slate-900 { background-color: #0f172a; }
+        .bg-slate-900\/90 { background-color: rgba(15, 23, 42, 0.90); }
+        .bg-slate-900\/95 { background-color: rgba(15, 23, 42, 0.95); }
+        .bg-sky-400 { background-color: #38bdf8; }
+        .bg-sky-400\/30 { background-color: rgba(56, 189, 248, 0.30); }
+        .bg-sky-500\/20 { background-color: rgba(14, 165, 233, 0.20); }
+        .bg-sky-600 { background-color: #0284c7; }
+        .bg-sky-600\/40 { background-color: rgba(2, 132, 199, 0.40); }
+        .bg-emerald-500\/30 { background-color: rgba(16, 185, 129, 0.30); }
+        .bg-amber-300 { background-color: #fcd34d; }
+        .bg-amber-400\/25 { background-color: rgba(251, 191, 36, 0.25); }
+        .bg-amber-400\/30 { background-color: rgba(251, 191, 36, 0.30); }
+        .bg-amber-500\/20 { background-color: rgba(245, 158, 11, 0.20); }
+        .bg-rose-950\/50 { background-color: rgba(76, 5, 25, 0.50); }
+        .hover\:bg-white\/10:hover { background-color: rgba(255, 255, 255, 0.10); }
+        .hover\:bg-white\/15:hover { background-color: rgba(255, 255, 255, 0.15); }
+        .hover\:bg-white\/20:hover { background-color: rgba(255, 255, 255, 0.20); }
+        .hover\:bg-white\/25:hover { background-color: rgba(255, 255, 255, 0.25); }
+        .hover\:bg-sky-500\/30:hover { background-color: rgba(14, 165, 233, 0.30); }
+        .hover\:bg-sky-500\/40:hover { background-color: rgba(14, 165, 233, 0.40); }
+        .hover\:bg-sky-600\/60:hover { background-color: rgba(2, 132, 199, 0.60); }
+        .hover\:bg-amber-500\/40:hover { background-color: rgba(245, 158, 11, 0.40); }
+        .hover\:bg-red-500\/20:hover { background-color: rgba(239, 68, 68, 0.20); }
+
+        .bg-gradient-to-r { background-image: linear-gradient(to right, var(--tw-gradient-stops)); }
+        .from-green-400 {
+            --tw-gradient-from: #4ade80;
+            --tw-gradient-to: rgba(74, 222, 128, 0);
+            --tw-gradient-stops: var(--tw-gradient-from), var(--tw-gradient-to);
+        }
+        .via-yellow-400 {
+            --tw-gradient-to: rgba(250, 204, 21, 0);
+            --tw-gradient-stops: var(--tw-gradient-from), #facc15, var(--tw-gradient-to);
+        }
+        .to-violet-500 { --tw-gradient-to: #8b5cf6; }
+        .from-sky-400 {
+            --tw-gradient-from: #38bdf8;
+            --tw-gradient-to: rgba(56, 189, 248, 0);
+            --tw-gradient-stops: var(--tw-gradient-from), var(--tw-gradient-to);
+        }
+        .via-amber-300 {
+            --tw-gradient-to: rgba(252, 211, 77, 0);
+            --tw-gradient-stops: var(--tw-gradient-from), #fcd34d, var(--tw-gradient-to);
+        }
+        .to-orange-400 { --tw-gradient-to: #fb923c; }
+        .from-amber-500\/20 {
+            --tw-gradient-from: rgba(245, 158, 11, 0.20);
+            --tw-gradient-to: rgba(245, 158, 11, 0);
+            --tw-gradient-stops: var(--tw-gradient-from), var(--tw-gradient-to);
+        }
+        .via-sky-600\/20 {
+            --tw-gradient-to: rgba(2, 132, 199, 0);
+            --tw-gradient-stops: var(--tw-gradient-from), rgba(2, 132, 199, 0.20), var(--tw-gradient-to);
+        }
+        .to-indigo-600\/20 { --tw-gradient-to: rgba(79, 70, 229, 0.20); }
+
+        /* Borders & Radius */
+        .rounded { border-radius: 0.25rem; }
+        .rounded-lg { border-radius: 0.5rem; }
+        .rounded-xl { border-radius: 0.75rem; }
+        .rounded-2xl { border-radius: 1rem; }
+        .rounded-t-3xl { border-top-left-radius: 1.5rem; border-top-right-radius: 1.5rem; }
+        .rounded-full { border-radius: 9999px; }
+
+        .border { border-width: 1px; }
+        .border-t { border-top-width: 1px; }
+        .border-b { border-bottom-width: 1px; }
+        .border-white\/5 { border-color: rgba(255, 255, 255, 0.05); }
+        .border-white\/10 { border-color: rgba(255, 255, 255, 0.10); }
+        .border-white\/15 { border-color: rgba(255, 255, 255, 0.15); }
+        .border-white\/20 { border-color: rgba(255, 255, 255, 0.20); }
+        .border-white\/35 { border-color: rgba(255, 255, 255, 0.35); }
+        .border-sky-400\/35 { border-color: rgba(56, 189, 248, 0.35); }
+        .border-sky-400\/40 { border-color: rgba(56, 189, 248, 0.40); }
+        .border-sky-400\/50 { border-color: rgba(56, 189, 248, 0.50); }
+        .border-emerald-400\/30 { border-color: rgba(52, 211, 153, 0.30); }
+        .border-amber-300\/30 { border-color: rgba(252, 211, 77, 0.30); }
+        .border-amber-400\/40 { border-color: rgba(251, 191, 36, 0.40); }
+        .border-rose-400\/40 { border-color: rgba(251, 113, 133, 0.40); }
+        .focus\:border-sky-400:focus { border-color: #38bdf8; }
+        .focus\:outline-none:focus, .peer:focus ~ .peer-focus\:outline-none { outline: 2px solid transparent; outline-offset: 2px; }
+        .divide-y.divide-white\/10 > :not([hidden]) ~ :not([hidden]) {
+            border-top-width: 1px;
+            border-color: rgba(255, 255, 255, 0.10);
+        }
+
+        /* Opacity */
+        .opacity-0 { opacity: 0; }
+        .opacity-25 { opacity: 0.25; }
+        .opacity-40 { opacity: 0.40; }
+        .opacity-70 { opacity: 0.70; }
+        .opacity-75 { opacity: 0.75; }
+        .opacity-100 { opacity: 1; }
+
+        /* Effects: Shadows, Blur, Backdrop Blur, Rings */
+        .shadow-sm { box-shadow: 0 1px 2px 0 rgba(0, 0, 0, 0.05); }
+        .shadow { box-shadow: 0 1px 3px 0 rgba(0, 0, 0, 0.10), 0 1px 2px -1px rgba(0, 0, 0, 0.10); }
+        .shadow-md { box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.10), 0 2px 4px -2px rgba(0, 0, 0, 0.10); }
+        .shadow-lg { box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.10), 0 4px 6px -4px rgba(0, 0, 0, 0.10); }
+        .shadow-2xl { box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.25); }
+        .shadow-amber-500\/5 { --tw-shadow-color: rgba(245, 158, 11, 0.05); }
+        .ring-2.ring-white\/50.shadow-\[0_0_10px_rgba\(255\,255\,255\,0\.9\)\] {
+            box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.50), 0 0 10px rgba(255, 255, 255, 0.9);
+        }
+        .ring-2 { box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.50); }
+        .ring-white\/50 { --tw-ring-color: rgba(255, 255, 255, 0.50); }
+        .shadow-\[0_0_10px_rgba\(255\,255\,255\,0\.9\)\] { box-shadow: 0 0 10px rgba(255, 255, 255, 0.9); }
+        .drop-shadow-sm { filter: drop-shadow(0 1px 1px rgba(0, 0, 0, 0.05)); }
+        .blur-3xl { filter: blur(64px); }
+        .backdrop-blur-sm { backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px); }
+        .backdrop-blur-md { backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); }
+        .backdrop-blur-2xl { backdrop-filter: blur(40px); -webkit-backdrop-filter: blur(40px); }
+
+        /* Composable Transforms */
+        .transform,
+        .-translate-x-1\/2,
+        .-translate-y-1\/2,
+        .-translate-y-4,
+        .translate-y-0,
+        .translate-y-full,
+        .-rotate-90,
+        .rotate-180,
+        .hover\:scale-105,
+        .active\:scale-90,
+        .active\:scale-95,
+        .active\:scale-98 {
+            transform: translate3d(var(--tw-translate-x, 0), var(--tw-translate-y, 0), 0)
+                       rotate(var(--tw-rotate, 0deg))
+                       scaleX(var(--tw-scale-x, 1))
+                       scaleY(var(--tw-scale-y, 1));
+        }
+        .-translate-x-1\/2 { --tw-translate-x: -50%; }
+        .-translate-y-1\/2 { --tw-translate-y: -50%; }
+        .-translate-y-4 { --tw-translate-y: -1rem; }
+        .translate-y-0 { --tw-translate-y: 0px; }
+        .translate-y-full { --tw-translate-y: 100%; }
+        .-rotate-90 { --tw-rotate: -90deg; }
+        .rotate-180 { --tw-rotate: 180deg; }
+        .hover\:scale-105:hover { --tw-scale-x: 1.05; --tw-scale-y: 1.05; }
+        .active\:scale-90:active { --tw-scale-x: 0.90; --tw-scale-y: 0.90; }
+        .active\:scale-95:active { --tw-scale-x: 0.95; --tw-scale-y: 0.95; }
+        .active\:scale-98:active { --tw-scale-x: 0.98; --tw-scale-y: 0.98; }
+
+        /* Transitions (duration/easing placed after transition-* so they override default 150ms) */
+        .transition {
+            transition-property: color, background-color, border-color, text-decoration-color, fill, stroke, opacity, box-shadow, transform, filter, backdrop-filter;
+            transition-timing-function: cubic-bezier(0.4, 0, 0.2, 1);
+            transition-duration: 150ms;
+        }
+        .transition-all {
+            transition-property: all;
+            transition-timing-function: cubic-bezier(0.4, 0, 0.2, 1);
+            transition-duration: 150ms;
+        }
+        .transition-opacity {
+            transition-property: opacity;
+            transition-timing-function: cubic-bezier(0.4, 0, 0.2, 1);
+            transition-duration: 150ms;
+        }
+        .transition-transform {
+            transition-property: transform;
+            transition-timing-function: cubic-bezier(0.4, 0, 0.2, 1);
+            transition-duration: 150ms;
+        }
+        .duration-200 { transition-duration: 200ms; }
+        .duration-300 { transition-duration: 300ms; }
+        .duration-700 { transition-duration: 700ms; }
+        .duration-1000 { transition-duration: 1000ms; }
+        .ease-out { transition-timing-function: cubic-bezier(0, 0, 0.2, 1); }
+
+        /* Toggle Switch (Peer + ::after) */
+        .after\:content-\[\'\'\]::after { content: ''; }
+        .after\:absolute::after { position: absolute; }
+        .after\:top-\[2px\]::after { top: 2px; }
+        .after\:left-\[2px\]::after { left: 2px; }
+        .after\:h-4::after { height: 1rem; }
+        .after\:w-4::after { width: 1rem; }
+        .after\:rounded-full::after { border-radius: 9999px; }
+        .after\:bg-white::after { background-color: #ffffff; }
+        .after\:transition-all::after {
+            transition-property: all;
+            transition-timing-function: cubic-bezier(0.4, 0, 0.2, 1);
+            transition-duration: 150ms;
+        }
+        .peer:checked ~ .peer-checked\:bg-emerald-500 { background-color: #10b981; }
+        .peer:checked ~ .peer-checked\:after\:border-white::after { border-color: #ffffff; }
+        .peer:checked ~ .peer-checked\:after\:translate-x-full::after { transform: translateX(100%); }
+
+        /* Responsive (sm: >= 640px) */
+        @media (min-width: 640px) {
+            .sm\:items-center { align-items: center; }
+            .sm\:p-4 { padding: 1rem; }
+            .sm\:rounded-3xl { border-radius: 1.5rem; }
         }
     </style>
 </head>
-<body class="theme-clear-day text-white antialiased pb-12 transition-all">
+<body class="theme-clear-day text-white antialiased transition-all">
 
     <!-- Floating Refresh / Loading Indicator Pill -->
     <div id="topLoadingIndicator" class="fixed top-2.5 left-1/2 -translate-x-1/2 z-50 bg-slate-900/90 border border-sky-400/40 text-sky-200 px-3.5 py-1 rounded-full shadow-lg backdrop-blur-md text-xs font-semibold flex items-center gap-1.5 transition-all duration-300 opacity-0 pointer-events-none -translate-y-4">
@@ -601,7 +1233,7 @@ def _build_miniapp_html() -> str:
                     <svg class="w-4 h-4 text-white/90" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"></path></svg>
                 </button>
 
-                <!-- Settings Button (refresh o'ng tomonida) -->
+                <!-- Settings Button -->
                 <button onclick="openSettingsModal()" id="settingsBtn" class="glass-pill w-8 h-8 rounded-full flex items-center justify-center active:scale-90 transition shadow-sm" title="Sozlamalar">
                     <svg class="w-4 h-4 text-white/90" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"></path>
@@ -610,6 +1242,12 @@ def _build_miniapp_html() -> str:
                 </button>
             </div>
         </header>
+
+        <!-- Error / Retry Banner -->
+        <div id="dataErrorBanner" class="hidden glass-card p-3.5 border border-rose-400/40 bg-rose-950/50 flex items-center justify-between gap-3">
+            <div class="text-xs text-rose-100 leading-snug" id="dataErrorText">Ma'lumotlarni yuklashda xatolik yuz berdi</div>
+            <button onclick="refreshData()" id="btnRetryData" class="px-3 py-1.5 rounded-xl bg-white/15 hover:bg-white/25 text-xs font-bold text-white flex-shrink-0 active:scale-95 transition">Qayta urinish</button>
+        </div>
 
         <!-- Hero Weather Section -->
         <section class="text-center pt-2 pb-1 flex flex-col items-center">
@@ -660,9 +1298,7 @@ def _build_miniapp_html() -> str:
                         <circle id="aqiProgressCircle" cx="50" cy="50" r="40" stroke="#22c55e" stroke-width="9" fill="none" stroke-linecap="round" stroke-dasharray="251.2" stroke-dashoffset="251.2" class="transition-all duration-1000 ease-out"></circle>
                     </svg>
                     <div class="absolute inset-0 flex flex-col items-center justify-center">
-                        <div id="aqiGaugeCenterIcon" class="w-6 h-6 flex items-center justify-center">
-                            <!-- Dynamically colored AQI icon -->
-                        </div>
+                        <div id="aqiGaugeCenterIcon" class="w-6 h-6 flex items-center justify-center"></div>
                         <span class="text-[8px] uppercase font-bold text-white/60 mt-0.5">AQI</span>
                     </div>
                 </div>
@@ -711,7 +1347,6 @@ def _build_miniapp_html() -> str:
                 </span>
                 <span id="tHourlyTitle">24 Soatlik Prognoz</span>
             </div>
-            <!-- Horizontal Carousel -->
             <div id="hourlyContainer" class="flex items-center gap-3 overflow-x-auto hide-scrollbar pt-2 pb-1 scroll-smooth">
                 <div class="flex gap-3">
                     <div class="w-16 h-24 bg-white/10 rounded-2xl animate-pulse"></div>
@@ -807,7 +1442,6 @@ def _build_miniapp_html() -> str:
                         <div id="valSunset" class="font-bold text-white mt-0.5">--:--</div>
                     </div>
                 </div>
-                <!-- Sun Position Track -->
                 <div class="relative w-full bg-white/10 h-1.5 rounded-full mt-1">
                     <div id="sunPosDot" class="absolute -top-1 w-3.5 h-3.5 bg-amber-300 rounded-full shadow-md transition-all duration-700" style="left: 50%;"></div>
                 </div>
@@ -851,7 +1485,6 @@ def _build_miniapp_html() -> str:
     <!-- District Selector Drawer / Modal -->
     <div id="districtModal" class="fixed inset-0 z-50 bg-black/60 backdrop-blur-md hidden opacity-0 transition-opacity duration-300 flex items-end sm:items-center justify-center p-0 sm:p-4">
         <div id="districtModalCard" class="w-full max-w-md bg-slate-900 border border-white/20 rounded-t-3xl sm:rounded-3xl p-5 max-h-[85vh] flex flex-col transform translate-y-full transition-transform duration-300 shadow-2xl">
-            <!-- Modal Header -->
             <div class="flex items-center justify-between pb-3 border-b border-white/10">
                 <div class="flex items-center gap-2">
                     <span class="w-5 h-5 text-sky-400 flex items-center justify-center">
@@ -862,31 +1495,33 @@ def _build_miniapp_html() -> str:
                 <button onclick="closeDistrictModal()" class="w-8 h-8 rounded-full bg-white/10 flex items-center justify-center text-white/70 active:scale-90 transition">✕</button>
             </div>
 
-            <!-- Search Input with spinner -->
-            <div class="pt-3 pb-2 relative">
-                <input type="text" id="districtSearchInput" oninput="handleDistrictSearch(this.value)" placeholder="Shahar yoki tuman qidirish..." class="w-full bg-white/10 border border-white/15 rounded-xl px-4 py-2.5 text-sm text-white placeholder-white/40 focus:outline-none focus:border-sky-400 transition pr-9">
-                <div id="searchSpinner" class="absolute right-3 top-5 hidden">
-                    <svg class="animate-spin h-4 w-4 text-sky-400" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4" fill="none"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z"></path></svg>
+            <div class="pt-3 pb-2 flex flex-col gap-2">
+                <div class="relative">
+                    <input type="text" id="districtSearchInput" oninput="handleDistrictSearch(this.value)" placeholder="Shahar yoki tuman qidirish..." class="w-full bg-white/10 border border-white/15 rounded-xl px-4 py-2.5 text-sm text-white placeholder-white/40 focus:outline-none focus:border-sky-400 transition pr-9">
+                    <div id="searchSpinner" class="absolute right-3 top-3 hidden">
+                        <svg class="animate-spin h-4 w-4 text-sky-400" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4" fill="none"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z"></path></svg>
+                    </div>
                 </div>
+                <button onclick="detectMyLocation()" id="btnDetectGps" class="w-full py-2 px-3 rounded-xl bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/35 text-xs font-bold text-sky-200 flex items-center justify-center gap-1.5 active:scale-98 transition">
+                    <span class="w-3.5 h-3.5 flex items-center justify-center text-sky-300">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-full h-full"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg>
+                    </span>
+                    <span id="lblDetectGps">Joriy joylashuvimni aniqlash (GPS)</span>
+                </button>
             </div>
 
-            <!-- Search Mode Header (Visible when searching) -->
             <div id="searchSectionHeader" class="hidden text-[11px] font-bold text-white/60 uppercase tracking-wider pb-1 pt-1 flex items-center justify-between">
                 <span id="lblSearchResultsTitle">Qidiruv natijalari</span>
                 <span id="lblGlobalSearchBadge" class="text-[10px] text-sky-400 font-normal">Global qidiruv</span>
             </div>
 
-            <!-- Districts List -->
-            <div id="districtListScroll" class="flex-1 overflow-y-auto hide-scrollbar flex flex-col gap-2 py-1">
-                <!-- Dynamically populated -->
-            </div>
+            <div id="districtListScroll" class="flex-1 overflow-y-auto hide-scrollbar flex flex-col gap-2 py-1"></div>
         </div>
     </div>
 
     <!-- Settings Modal / Drawer -->
     <div id="settingsModal" class="fixed inset-0 z-50 bg-black/60 backdrop-blur-md hidden opacity-0 transition-opacity duration-300 flex items-end sm:items-center justify-center p-0 sm:p-4">
         <div id="settingsModalCard" class="w-full max-w-md bg-slate-900 border border-white/20 rounded-t-3xl sm:rounded-3xl p-5 max-h-[88vh] flex flex-col transform translate-y-full transition-transform duration-300 shadow-2xl">
-            <!-- Modal Header -->
             <div class="flex items-center justify-between pb-3 border-b border-white/10">
                 <div class="flex items-center gap-2">
                     <span class="w-5 h-5 text-sky-400 flex items-center justify-center">
@@ -897,9 +1532,7 @@ def _build_miniapp_html() -> str:
                 <button onclick="closeSettingsModal()" class="w-8 h-8 rounded-full bg-white/10 flex items-center justify-center text-white/70 active:scale-90 transition">✕</button>
             </div>
 
-            <!-- Modal Content (Scrollable) -->
             <div class="flex-1 overflow-y-auto hide-scrollbar flex flex-col gap-3 py-3">
-                <!-- Section 1: Alerts & Digest -->
                 <div class="bg-white/5 border border-white/10 rounded-2xl p-3.5 flex flex-col gap-3">
                     <div class="text-xs uppercase tracking-wider font-bold text-white/70 flex items-center gap-1.5" id="tSectionAlerts">
                         <span class="w-4 h-4 text-sky-300 flex items-center justify-center">
@@ -908,7 +1541,6 @@ def _build_miniapp_html() -> str:
                         <span id="tSectionAlertsText">Bildirishnomalar</span>
                     </div>
 
-                    <!-- Hazardous Air Alert Toggle -->
                     <div class="flex items-center justify-between pt-1">
                         <div class="pr-3">
                             <div class="text-xs font-bold text-white/90 flex items-center gap-1.5">
@@ -927,7 +1559,6 @@ def _build_miniapp_html() -> str:
 
                     <div class="h-px bg-white/10 my-0.5"></div>
 
-                    <!-- Daily Morning Digest Toggle -->
                     <div class="flex items-center justify-between">
                         <div class="pr-3">
                             <div class="text-xs font-bold text-white/90 flex items-center gap-1.5">
@@ -945,7 +1576,6 @@ def _build_miniapp_html() -> str:
                     </div>
                 </div>
 
-                <!-- Section 2: Digest Schedule & Timezone -->
                 <div id="settingsScheduleSection" class="bg-white/5 border border-white/10 rounded-2xl p-3.5 flex flex-col gap-3 transition">
                     <div class="text-xs uppercase tracking-wider font-bold text-white/70 flex items-center gap-1.5" id="tSectionSchedule">
                         <span class="w-4 h-4 text-sky-300 flex items-center justify-center">
@@ -954,7 +1584,6 @@ def _build_miniapp_html() -> str:
                         <span id="tSectionScheduleText">Vaqt va mintaqa</span>
                     </div>
 
-                    <!-- Time picker pills -->
                     <div>
                         <div class="text-[11px] font-semibold text-white/80 mb-2" id="lblDigestTimeTitle">Xabar yuborish vaqti</div>
                         <div class="grid grid-cols-3 gap-1.5" id="digestTimePills">
@@ -967,7 +1596,6 @@ def _build_miniapp_html() -> str:
                         </div>
                     </div>
 
-                    <!-- Timezone Select -->
                     <div class="pt-0.5">
                         <div class="text-[11px] font-semibold text-white/80 mb-1.5" id="lblTimezoneTitle">Vaqt mintaqasi</div>
                         <select id="settingTimezoneSelect" onchange="onTimezoneChange(this.value)" class="w-full bg-slate-800 border border-white/20 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-sky-400 transition">
@@ -985,7 +1613,6 @@ def _build_miniapp_html() -> str:
                     </div>
                 </div>
 
-                <!-- Section 3: Home District -->
                 <div class="bg-white/5 border border-white/10 rounded-2xl p-3.5 flex flex-col gap-2.5">
                     <div class="text-xs uppercase tracking-wider font-bold text-white/70 flex items-center gap-1.5" id="tSectionHome">
                         <span class="w-4 h-4 text-amber-300 flex items-center justify-center">
@@ -1016,7 +1643,6 @@ def _build_miniapp_html() -> str:
                     </div>
                 </div>
 
-                <!-- Status Toast inside modal -->
                 <div id="settingsSaveToast" class="text-center text-xs text-emerald-400 font-semibold py-0.5 opacity-0 transition-opacity duration-200">
                     ✓ Sozlamalar saqlandi
                 </div>
@@ -1024,46 +1650,152 @@ def _build_miniapp_html() -> str:
         </div>
     </div>
 
-    <!-- Frontend Application Logic -->
     <script>
         const tg = window.Telegram?.WebApp;
+
+        function tgSupports(minVersion) {
+            if (!tg) return false;
+            try {
+                if (typeof tg.isVersionAtLeast === 'function') {
+                    return tg.isVersionAtLeast(minVersion);
+                }
+                const cur = String(tg.version || '6.0').split('.').map(Number);
+                const req = String(minVersion).split('.').map(Number);
+                for (let i = 0; i < Math.max(cur.length, req.length); i++) {
+                    const a = cur[i] || 0;
+                    const b = req[i] || 0;
+                    if (a !== b) return a > b;
+                }
+                return true;
+            } catch(e) {
+                return false;
+            }
+        }
+
+        function setTgColors(headerColor, bgColor) {
+            if (!tgSupports('6.1')) return;
+            try {
+                tg.setHeaderColor?.(headerColor);
+                tg.setBackgroundColor?.(bgColor);
+            } catch(e) {}
+        }
+
+        function applyTelegramSafeAreas() {
+            if (!tg) return;
+            const safeTop = tg.safeAreaInset?.top || 0;
+            const contentTop = tg.contentSafeAreaInset?.top || 0;
+            const safeBottom = tg.safeAreaInset?.bottom || 0;
+            document.documentElement.style.setProperty('--tg-safe-top', `${safeTop + contentTop}px`);
+            document.documentElement.style.setProperty('--tg-safe-bottom', `${safeBottom}px`);
+        }
+
         if (tg) {
             tg.ready();
             tg.expand();
-            tg.setHeaderColor('#0284c7');
-            tg.setBackgroundColor('#0369a1');
+            if (tgSupports('7.7')) {
+                try { tg.disableVerticalSwipes?.(); } catch(e) {}
+            }
+            setTgColors('#0284c7', '#0369a1');
+            if (tgSupports('8.0')) {
+                applyTelegramSafeAreas();
+                try {
+                    tg.onEvent?.('safeAreaChanged', applyTelegramSafeAreas);
+                    tg.onEvent?.('contentSafeAreaChanged', applyTelegramSafeAreas);
+                } catch(e) {}
+            }
         }
 
-        let currentLang = 'uz';
-        let currentDistrictId = localStorage.getItem('havo_current_district_id') || null;
+        function escHtml(str) {
+            return String(str ?? '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
+        function tgFetch(url, options = {}) {
+            const headers = Object.assign({}, options.headers || {});
+            if (tg?.initData) {
+                headers['X-Telegram-Init-Data'] = tg.initData;
+            }
+            return fetch(url, Object.assign({}, options, { headers }));
+        }
+
+        function cloudGet(key) {
+            return new Promise((resolve) => {
+                let fallback = null;
+                try { fallback = localStorage.getItem(key); } catch(e) {}
+                if (tgSupports('6.9') && tg?.CloudStorage?.getItem) {
+                    try {
+                        tg.CloudStorage.getItem(key, (err, val) => {
+                            if (!err && val) resolve(val);
+                            else resolve(fallback);
+                        });
+                        return;
+                    } catch(e) {}
+                }
+                resolve(fallback);
+            });
+        }
+
+        function cloudSet(key, val) {
+            try { localStorage.setItem(key, String(val)); } catch(e) {}
+            if (tgSupports('6.9') && tg?.CloudStorage?.setItem) {
+                try { tg.CloudStorage.setItem(key, String(val)); } catch(e) {}
+            }
+        }
+
+        function detectInitialLang() {
+            try {
+                const stored = localStorage.getItem('ekoradar_lang');
+                if (stored && ['uz', 'ru', 'en'].includes(stored)) return stored;
+            } catch(e) {}
+            const tgCode = (tg?.initDataUnsafe?.user?.language_code || '').toLowerCase();
+            if (tgCode.startsWith('ru')) return 'ru';
+            if (tgCode.startsWith('en')) return 'en';
+            return 'uz';
+        }
+
+        const startParam =
+            tg?.initDataUnsafe?.start_param ||
+            new URLSearchParams(window.location.search).get('tgWebAppStartParam') ||
+            '';
+
+        let currentLang = detectInitialLang();
+        let currentDistrictId = startParam ? null : (localStorage.getItem('havo_current_district_id') || null);
         let allDistricts = { city: [], regions: [], other: [] };
         let currentTab = 'city';
+        let activeModal = null;
 
-        // High-Precision SVG System (Apple Weather & SF Symbols inspired)
+        function syncTelegramBackButton() {
+            if (!tgSupports('6.1') || !tg?.BackButton) return;
+            try {
+                if (activeModal) {
+                    tg.BackButton.show();
+                } else {
+                    tg.BackButton.hide();
+                }
+            } catch(e) {}
+        }
+
+        if (tgSupports('6.1') && tg?.BackButton) {
+            try {
+                tg.BackButton.onClick(() => {
+                    if (activeModal === 'district') closeDistrictModal();
+                    else if (activeModal === 'settings') closeSettingsModal();
+                });
+            } catch(e) {}
+        }
+
         const AppIcons = {
-            wind: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-full h-full"><path d="M4 8h10.5a2.5 2.5 0 1 0-2.5-2.5"/><path d="M2 13h15.5a3 3 0 1 0-3-3"/><path d="M7 18h7a2 2 0 1 0-2-2"/></svg>`,
-            humidity: `<svg viewBox="0 0 24 24" fill="none" class="w-full h-full"><path d="M12 2.5 C12 2.5 5 11 5 16 A 7 7 0 0 0 19 16 C19 11 12 2.5 12 2.5 Z" fill="#0284C7" stroke="#38BDF8" stroke-width="1.6"/><path d="M9 14.5 A 3.5 3.5 0 0 0 12 18" stroke="#FFFFFF" stroke-width="1.4" stroke-linecap="round" opacity="0.8"/></svg>`,
-            uv: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-full h-full"><circle cx="12" cy="12" r="4.5"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>`,
-            sun: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-full h-full"><path d="M3 18h18"/><path d="M7 18a5 5 0 0 1 10 0"/><path d="M12 7V4M17 9l2-2M7 9L5 7"/></svg>`,
-            pressure: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-full h-full"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 1.5"/><path d="M9 3h6"/></svg>`,
-            leaf: `<svg viewBox="0 0 24 24" fill="none" class="w-full h-full"><path d="M4 20 C6 14 11 9 19 5 C19 13 14 18 8 20 Z" fill="#10B981" stroke="#34D399" stroke-width="1.5"/><path d="M7 17 C10 13 13 10 17 7" stroke="#FFFFFF" stroke-width="1.3" stroke-linecap="round" opacity="0.8"/></svg>`,
-            clock: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-full h-full"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>`,
-            calendar: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-full h-full"><rect x="3" y="4" width="18" height="17" rx="3"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/><circle cx="8" cy="14" r="1" fill="currentColor"/><circle cx="12" cy="14" r="1" fill="currentColor"/><circle cx="16" cy="14" r="1" fill="currentColor"/></svg>`,
             pin: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-full h-full"><path d="M12 21c-4-4.5-7-8.5-7-12a7 7 0 0 1 14 0c0 3.5-3 7.5-7 12z"/><circle cx="12" cy="9" r="2.5" fill="currentColor"/></svg>`,
             home: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-full h-full"><path d="M3 10.5L12 3l9 7.5V20a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-9.5z"/><path d="M9 22V12h6v10"/></svg>`,
             globe: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-full h-full"><circle cx="12" cy="12" r="9"/><line x1="3" y1="12" x2="21" y2="12"/><path d="M12 3a14.5 14.5 0 0 1 0 18a14.5 14.5 0 0 1 0-18z"/></svg>`,
-            gear: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-full h-full"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>`,
-            city: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-full h-full"><path d="M3 21h18M5 21V7l8-4v18M13 10l6 3v8M9 9v.01M9 13v.01M9 17v.01M17 15v.01M17 18v.01"/></svg>`,
-            bot: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-full h-full"><rect x="5" y="4" width="14" height="16" rx="3"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/><path d="M9 14h6"/><path d="M12 1v3"/></svg>`,
-            bell: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-full h-full"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>`,
-            alert: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-full h-full"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>`,
-            refresh: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-full h-full"><path d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>`,
-            trash: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-full h-full"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>`,
             plus: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" class="w-full h-full"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>`,
             dropSmall: `<svg viewBox="0 0 16 16" fill="currentColor" class="w-2.5 h-2.5 inline-block"><path d="M8 2 C8 2 3.5 7.5 3.5 11 A 4.5 4.5 0 0 0 12.5 11 C12.5 7.5 8 2 8 2 Z"/></svg>`,
         };
 
-        // Volumetric 3D Weather Illustrations (Self-contained SVG system)
         const WeatherIcons = {
             clearDay: (cls) => `
                 <svg viewBox="0 0 64 64" fill="none" class="${cls}">
@@ -1109,7 +1841,6 @@ def _build_miniapp_html() -> str:
                             <stop offset="100%" stop-color="#CA8A04" stop-opacity="0"/>
                         </linearGradient>
                     </defs>
-                    <!-- Elegant Sparkling Stars -->
                     <g fill="#FEF08A">
                         <path d="M15 16 L16.5 19.5 L20 21 L16.5 22.5 L15 26 L13.5 22.5 L10 21 L13.5 19.5 Z" opacity="0.95"/>
                         <path d="M48 13 L49.2 15.5 L52 16.5 L49.2 17.5 L48 20 L46.8 17.5 L44 16.5 L46.8 15.5 Z" opacity="0.8"/>
@@ -1117,12 +1848,8 @@ def _build_miniapp_html() -> str:
                         <circle cx="51" cy="36" r="1.3" opacity="0.7"/>
                         <circle cx="22" cy="54" r="1" opacity="0.6"/>
                     </g>
-                    <!-- Volumetric 3D Crescent Moon Body -->
-                    <path d="M40 10 C24 11 13 24 13 40 C13 51.5 21 59 31 60 C22.5 54 20.5 41 25.5 29 C29.5 20 36 14 45 11 C43.3 10.3 41.7 10 40 10 Z" 
-                          fill="url(#cn_moon)"/>
-                    <!-- 3D Bevel Rim Highlight -->
-                    <path d="M39 12 C25 13 15 25 15 40 C15 49.5 21 56 29 58" 
-                          stroke="url(#cn_crescent_bevel)" stroke-width="2.5" stroke-linecap="round" fill="none"/>
+                    <path d="M40 10 C24 11 13 24 13 40 C13 51.5 21 59 31 60 C22.5 54 20.5 41 25.5 29 C29.5 20 36 14 45 11 C43.3 10.3 41.7 10 40 10 Z" fill="url(#cn_moon)"/>
+                    <path d="M39 12 C25 13 15 25 15 40 C15 49.5 21 56 29 58" stroke="url(#cn_crescent_bevel)" stroke-width="2.5" stroke-linecap="round" fill="none"/>
                 </svg>`,
 
             partlyCloudyDay: (cls) => `
@@ -1152,8 +1879,7 @@ def _build_miniapp_html() -> str:
                         <line x1="54" y1="9" x2="56" y2="7"/>
                     </g>
                     <ellipse cx="34" cy="50" rx="19" ry="3" fill="url(#pcd_shadow)"/>
-                    <path d="M22 49 C15 49 10 44 10 38 C10 32.5 14 28 19.5 27.5 C21.5 20 28 15 35.5 15 C43.5 15 50 20.5 51.5 28 C56 29 59 33 59 38 C59 44 54 49 48 49 Z" 
-                          fill="url(#pcd_cloud)"/>
+                    <path d="M22 49 C15 49 10 44 10 38 C10 32.5 14 28 19.5 27.5 C21.5 20 28 15 35.5 15 C43.5 15 50 20.5 51.5 28 C56 29 59 33 59 38 C59 44 54 49 48 49 Z" fill="url(#pcd_cloud)"/>
                     <path d="M28 21 C32 18 39 18 43 22" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" opacity="0.8"/>
                     <path d="M14 35 C14 31 17 29 20 29" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round" opacity="0.6"/>
                 </svg>`,
@@ -1177,12 +1903,10 @@ def _build_miniapp_html() -> str:
                             <stop offset="100%" stop-color="#0F172A" stop-opacity="0"/>
                         </linearGradient>
                     </defs>
-                    <path d="M43 10 C34 11 27 18 27 27 C27 32 29 36 33 39 C29.5 35 28.5 28 32 21 C34.5 16 38.5 12 45 11 C44.3 10.6 43.6 10.2 43 10 Z" 
-                          fill="url(#pcn_moon)"/>
+                    <path d="M43 10 C34 11 27 18 27 27 C27 32 29 36 33 39 C29.5 35 28.5 28 32 21 C34.5 16 38.5 12 45 11 C44.3 10.6 43.6 10.2 43 10 Z" fill="url(#pcn_moon)"/>
                     <circle cx="50" cy="18" r="1.5" fill="#FEF08A" opacity="0.85"/>
                     <ellipse cx="34" cy="50" rx="19" ry="3" fill="url(#pcn_shadow)"/>
-                    <path d="M22 49 C15 49 10 44 10 38 C10 32.5 14 28 19.5 27.5 C21.5 20 28 15 35.5 15 C43.5 15 50 20.5 51.5 28 C56 29 59 33 59 38 C59 44 54 49 48 49 Z" 
-                          fill="url(#pcn_cloud)"/>
+                    <path d="M22 49 C15 49 10 44 10 38 C10 32.5 14 28 19.5 27.5 C21.5 20 28 15 35.5 15 C43.5 15 50 20.5 51.5 28 C56 29 59 33 59 38 C59 44 54 49 48 49 Z" fill="url(#pcn_cloud)"/>
                     <path d="M28 21 C32 18 39 18 43 22" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" opacity="0.75"/>
                 </svg>`,
 
@@ -1203,11 +1927,9 @@ def _build_miniapp_html() -> str:
                             <stop offset="100%" stop-color="#0F172A" stop-opacity="0"/>
                         </linearGradient>
                     </defs>
-                    <path d="M30 40 C25 40 21 36 21 32 C21 27.5 24 24 28.5 23.5 C30 18 35 14 41 14 C47.5 14 53 18.5 54 24.5 C58 25.5 60 28.5 60 32.5 C60 37 56 40 51 40 Z" 
-                          fill="url(#c_back)" opacity="0.9"/>
+                    <path d="M30 40 C25 40 21 36 21 32 C21 27.5 24 24 28.5 23.5 C30 18 35 14 41 14 C47.5 14 53 18.5 54 24.5 C58 25.5 60 28.5 60 32.5 C60 37 56 40 51 40 Z" fill="url(#c_back)" opacity="0.9"/>
                     <ellipse cx="32" cy="51" rx="21" ry="3.5" fill="url(#c_shadow)"/>
-                    <path d="M18 50 C12 50 8 45.5 8 40 C8 35 12 31 16.5 30.5 C18.5 23.5 24.5 19 31.5 19 C39 19 45 24 46.5 30.5 C50.5 31.5 53 35 53 39.5 C53 45 48.5 50 43 50 Z" 
-                          fill="url(#c_front)"/>
+                    <path d="M18 50 C12 50 8 45.5 8 40 C8 35 12 31 16.5 30.5 C18.5 23.5 24.5 19 31.5 19 C39 19 45 24 46.5 30.5 C50.5 31.5 53 35 53 39.5 C53 45 48.5 50 43 50 Z" fill="url(#c_front)"/>
                     <path d="M25 24 C28 22 34 22 38 25" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" opacity="0.75"/>
                 </svg>`,
 
@@ -1229,8 +1951,7 @@ def _build_miniapp_html() -> str:
                         </linearGradient>
                     </defs>
                     <ellipse cx="32" cy="42" rx="20" ry="3" fill="url(#rl_shadow)"/>
-                    <path d="M20 41 C14 41 10 37 10 32 C10 27.5 13.5 24 18 23.5 C20 17 26 13 32.5 13 C39.5 13 45 17.5 46.5 23.5 C50.5 24.5 53 27.5 53 32 C53 37 49 41 43.5 41 Z" 
-                          fill="url(#rl_cloud)"/>
+                    <path d="M20 41 C14 41 10 37 10 32 C10 27.5 13.5 24 18 23.5 C20 17 26 13 32.5 13 C39.5 13 45 17.5 46.5 23.5 C50.5 24.5 53 27.5 53 32 C53 37 49 41 43.5 41 Z" fill="url(#rl_cloud)"/>
                     <path d="M26 18 C29 16 35 16 38 19" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round" opacity="0.75"/>
                     <path d="M20 47 C20 45 22 43 22 43 C22 43 24 45 24 47 C24 48.5 23 50 22 50 C21 50 20 48.5 20 47 Z" fill="url(#rl_drop)"/>
                     <path d="M31 50 C31 48 33 46 33 46 C33 46 35 48 35 50 C35 51.5 34 53 33 53 C32 53 31 51.5 31 50 Z" fill="url(#rl_drop)"/>
@@ -1255,8 +1976,7 @@ def _build_miniapp_html() -> str:
                         </linearGradient>
                     </defs>
                     <ellipse cx="32" cy="38" rx="20" ry="3" fill="url(#rh_shadow)"/>
-                    <path d="M20 37 C14 37 10 33 10 28 C10 23.5 13.5 20 18 19.5 C20 13 26 9 32.5 9 C39.5 9 45 13.5 46.5 19.5 C50.5 20.5 53 23.5 53 28 C53 33 49 37 43.5 37 Z" 
-                          fill="url(#rh_cloud)"/>
+                    <path d="M20 37 C14 37 10 33 10 28 C10 23.5 13.5 20 18 19.5 C20 13 26 9 32.5 9 C39.5 9 45 13.5 46.5 19.5 C50.5 20.5 53 23.5 53 28 C53 33 49 37 43.5 37 Z" fill="url(#rh_cloud)"/>
                     <path d="M26 14 C29 12 35 12 38 15" stroke="#CBD5E1" stroke-width="1.8" stroke-linecap="round" opacity="0.6"/>
                     <g stroke="url(#rh_streak)" stroke-width="2.5" stroke-linecap="round">
                         <line x1="18" y1="44" x2="14" y2="54"/>
@@ -1286,11 +2006,9 @@ def _build_miniapp_html() -> str:
                         </linearGradient>
                     </defs>
                     <ellipse cx="32" cy="36" rx="20" ry="3" fill="url(#ts_shadow)"/>
-                    <path d="M20 35 C14 35 10 31 10 26 C10 21.5 13.5 18 18 17.5 C20 11 26 7 32.5 7 C39.5 7 45 11.5 46.5 17.5 C50.5 18.5 53 21.5 53 26 C53 31 49 35 43.5 35 Z" 
-                          fill="url(#ts_cloud)"/>
+                    <path d="M20 35 C14 35 10 31 10 26 C10 21.5 13.5 18 18 17.5 C20 11 26 7 32.5 7 C39.5 7 45 11.5 46.5 17.5 C50.5 18.5 53 21.5 53 26 C53 31 49 35 43.5 35 Z" fill="url(#ts_cloud)"/>
                     <path d="M26 12 C29 10 35 10 38 13" stroke="#94A3B8" stroke-width="1.8" stroke-linecap="round" opacity="0.6"/>
-                    <polygon points="34,25 23,39 30,39 26,56 41,36 33,36 38,25" 
-                             fill="url(#ts_bolt)"/>
+                    <polygon points="34,25 23,39 30,39 26,56 41,36 33,36 38,25" fill="url(#ts_bolt)"/>
                     <line x1="15" y1="44" x2="12" y2="52" stroke="#38BDF8" stroke-width="2" stroke-linecap="round"/>
                     <line x1="48" y1="43" x2="45" y2="51" stroke="#38BDF8" stroke-width="2" stroke-linecap="round"/>
                 </svg>`,
@@ -1309,8 +2027,7 @@ def _build_miniapp_html() -> str:
                         </linearGradient>
                     </defs>
                     <ellipse cx="32" cy="38" rx="20" ry="3" fill="url(#sn_shadow)"/>
-                    <path d="M20 37 C14 37 10 33 10 28 C10 23.5 13.5 20 18 19.5 C20 13 26 9 32.5 9 C39.5 9 45 13.5 46.5 19.5 C50.5 20.5 53 23.5 53 28 C53 33 49 37 43.5 37 Z" 
-                          fill="url(#sn_cloud)"/>
+                    <path d="M20 37 C14 37 10 33 10 28 C10 23.5 13.5 20 18 19.5 C20 13 26 9 32.5 9 C39.5 9 45 13.5 46.5 19.5 C50.5 20.5 53 23.5 53 28 C53 33 49 37 43.5 37 Z" fill="url(#sn_cloud)"/>
                     <path d="M26 14 C29 12 35 12 38 15" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round" opacity="0.8"/>
                     <g stroke="#BAE6FD" stroke-width="2" stroke-linecap="round">
                         <g transform="translate(32, 48)">
@@ -1377,7 +2094,6 @@ def _build_miniapp_html() -> str:
             }
         };
 
-        // Full UI Translation Dictionary (Clean labels with custom SVGs)
         const I18N = {
             uz: {
                 aqiTitle: "Havo Sifati (AQI)",
@@ -1440,6 +2156,13 @@ def _build_miniapp_html() -> str:
                 btnSetHome: "Joriy hududni uy qilish",
                 btnClearHome: "O'chirish",
                 savedToast: "✓ Sozlamalar saqlandi",
+                detectGps: "Joriy joylashuvimni aniqlash (GPS)",
+                detectingGps: "Joylashuv aniqlanmoqda...",
+                gpsUnavailable: "GPS lokatsiyani olish imkoni bo'lmadi",
+                tabCity: "Toshkent tumanlari",
+                tabRegions: "Viloyatlar",
+                errorLoad: "Ma'lumotlarni yuklashda xatolik yuz berdi",
+                retryBtn: "Qayta urinish",
             },
             ru: {
                 aqiTitle: "Качество Воздуха (AQI)",
@@ -1502,6 +2225,13 @@ def _build_miniapp_html() -> str:
                 btnSetHome: "Сделать текущий домашним",
                 btnClearHome: "Удалить",
                 savedToast: "✓ Настройки сохранены",
+                detectGps: "Определить мое местоположение (GPS)",
+                detectingGps: "Определение геопозиции...",
+                gpsUnavailable: "Не удалось получить геолокацию",
+                tabCity: "Районы Ташкента",
+                tabRegions: "Регионы",
+                errorLoad: "Ошибка при загрузке данных",
+                retryBtn: "Повторить",
             },
             en: {
                 aqiTitle: "Air Quality (AQI)",
@@ -1564,12 +2294,19 @@ def _build_miniapp_html() -> str:
                 btnSetHome: "Set current as Home",
                 btnClearHome: "Clear",
                 savedToast: "✓ Settings saved",
+                detectGps: "Detect my location (GPS)",
+                detectingGps: "Detecting location...",
+                gpsUnavailable: "Could not access GPS location",
+                tabCity: "Tashkent Districts",
+                tabRegions: "Regions",
+                errorLoad: "Failed to load weather data",
+                retryBtn: "Retry",
             }
         };
 
         function haptic(type = 'light') {
             try {
-                if (tg?.HapticFeedback) {
+                if (tgSupports('6.1') && tg?.HapticFeedback) {
                     tg.HapticFeedback.impactOccurred(type);
                 }
             } catch(e) {}
@@ -1591,12 +2328,9 @@ def _build_miniapp_html() -> str:
             setText('tSunTitle', t.sunTitle);
             setText('tPressureTitle', t.pressureTitle);
             setText('tChooseDistrictModal', t.chooseModal);
-            
+
             const searchInput = document.getElementById('districtSearchInput');
             if (searchInput && t.searchPlaceholder) searchInput.placeholder = t.searchPlaceholder;
-            
-            setText('tabCityBtn', t.tabCity);
-            setText('tabRegionBtn', t.tabRegions);
 
             setText('lblUpdatedAt', t.updatedAt);
             setText('lblCompass', t.compass);
@@ -1611,12 +2345,11 @@ def _build_miniapp_html() -> str:
             setText('badgePm25', t.epaBadge);
             setText('badgePm10', t.epaBadge);
 
-            // Dynamic placeholders if not loaded yet
             const weatherCondEl = document.getElementById('weatherCondition');
             if (weatherCondEl && (weatherCondEl.textContent.includes('...') || ['Yuklanmoqda...', 'Загрузка...', 'Loading...'].includes(weatherCondEl.textContent))) {
                 weatherCondEl.textContent = t.loading;
             }
-            const aqiAdviceEl = document.getElementById('advTextHealth') || document.getElementById('aqiAdviceText');
+            const aqiAdviceEl = document.getElementById('advTextHealth');
             if (aqiAdviceEl && (aqiAdviceEl.textContent.includes('...') || aqiAdviceEl.textContent.includes('tahlil') || aqiAdviceEl.textContent.includes('Анализ') || aqiAdviceEl.textContent.includes('Analyzing'))) {
                 aqiAdviceEl.textContent = t.analyzingAir;
             }
@@ -1629,7 +2362,6 @@ def _build_miniapp_html() -> str:
                 feelsLikeEl.textContent = `${t.feelsLike}: --°`;
             }
 
-            // Active lang dropdown button & checkmark update
             const labels = { uz: 'UZ', ru: 'RU', en: 'EN' };
             setText('currentLangLabel', labels[currentLang] || 'UZ');
 
@@ -1641,7 +2373,6 @@ def _build_miniapp_html() -> str:
                 }
             });
 
-            // Settings Modal texts
             setText('tSettingsModalTitle', t.settingsTitle);
             setText('tSectionAlertsText', t.secAlerts);
             setText('lblSettingAlert', t.lblAlert);
@@ -1657,16 +2388,13 @@ def _build_miniapp_html() -> str:
             setText('btnSetCurrentAsHomeText', t.btnSetHome);
             setText('btnClearHomeText', t.btnClearHome);
             setText('settingsSaveToast', t.savedToast);
-
-            // District Modal texts
-            setText('lblHomeDistrictBanner', t.myHomeTitle);
-            const hdSelBtn = document.getElementById('lblSelectHomeBtn');
-            if (hdSelBtn && t.select) hdSelBtn.textContent = t.select.replace(' →', '');
             setText('lblGlobalSearchBadge', t.globalSearchBadge);
             setText('lblSearchResultsTitle', t.globalResultsTitle);
+            setText('lblDetectGps', t.detectGps);
+            setText('dataErrorText', t.errorLoad);
+            setText('btnRetryData', t.retryBtn);
         }
 
-        // --- Settings Management ---
         let userSettings = {
             alert_enabled: true,
             daily_digest: false,
@@ -1677,9 +2405,8 @@ def _build_miniapp_html() -> str:
         };
 
         async function loadUserSettings() {
-            const tgUser = tg?.initDataUnsafe?.user;
-            const tgId = tgUser?.id;
-            if (!tgId) {
+            const hasTgSession = Boolean(tg?.initData);
+            if (!hasTgSession) {
                 try {
                     const local = localStorage.getItem('havo_user_settings');
                     if (local) {
@@ -1692,14 +2419,14 @@ def _build_miniapp_html() -> str:
             }
 
             try {
-                const res = await fetch(`/api/miniapp/settings?telegram_id=${tgId}&lang=${currentLang}`);
+                const res = await tgFetch(`/api/miniapp/settings?lang=${currentLang}`);
                 if (res.ok) {
                     userSettings = await res.json();
-                    if (!currentDistrictId) {
+                    if (!currentDistrictId && !startParam) {
                         const targetId = userSettings.district_id || userSettings.home_district_id;
                         if (targetId) {
                             currentDistrictId = targetId;
-                            try { localStorage.setItem('havo_current_district_id', targetId); } catch(e) {}
+                            cloudSet('havo_current_district_id', targetId);
                         }
                     }
                     renderSettingsUI();
@@ -1745,20 +2472,16 @@ def _build_miniapp_html() -> str:
             userSettings = Object.assign(userSettings, partialUpdate);
             renderSettingsUI();
 
-            const tgUser = tg?.initDataUnsafe?.user;
-            const tgId = tgUser?.id;
-
             try {
                 localStorage.setItem('havo_user_settings', JSON.stringify(userSettings));
             } catch(e) {}
 
-            if (tgId) {
+            if (tg?.initData) {
                 try {
-                    const payload = Object.assign({ telegram_id: tgId }, partialUpdate);
-                    const res = await fetch(`/api/miniapp/settings?lang=${currentLang}`, {
+                    const res = await tgFetch(`/api/miniapp/settings?lang=${currentLang}`, {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify(payload)
+                        body: JSON.stringify(partialUpdate)
                     });
                     if (res.ok) {
                         const data = await res.json();
@@ -1799,7 +2522,7 @@ def _build_miniapp_html() -> str:
 
         function setHomeToCurrentDistrict() {
             const curDistName = document.getElementById('currentDistrictName')?.textContent || '—';
-            saveSettings({ home_district_id: currentDistrictId, home_district_name: curDistName });
+            saveSettings({ home_district_id: Number(currentDistrictId), home_district_name: curDistName });
         }
 
         function clearHomeDistrict() {
@@ -1811,6 +2534,8 @@ def _build_miniapp_html() -> str:
             loadUserSettings();
             const modal = document.getElementById('settingsModal');
             const card = document.getElementById('settingsModalCard');
+            activeModal = 'settings';
+            syncTelegramBackButton();
             modal.classList.remove('hidden');
             setTimeout(() => {
                 modal.classList.remove('opacity-0');
@@ -1822,6 +2547,8 @@ def _build_miniapp_html() -> str:
             haptic('light');
             const modal = document.getElementById('settingsModal');
             const card = document.getElementById('settingsModalCard');
+            if (activeModal === 'settings') activeModal = null;
+            syncTelegramBackButton();
             modal.classList.add('opacity-0');
             card.classList.add('translate-y-full');
             setTimeout(() => {
@@ -1872,22 +2599,22 @@ def _build_miniapp_html() -> str:
 
             if (isNight) {
                 body.classList.add('theme-clear-night');
-                tg?.setHeaderColor?.('#0f172a');
+                setTgColors('#0f172a', '#020617');
                 return;
             }
 
             if ([0, 1].includes(weatherCode)) {
                 body.classList.add('theme-clear-day');
-                tg?.setHeaderColor?.('#0284c7');
+                setTgColors('#0284c7', '#0369a1');
             } else if ([2, 3].includes(weatherCode)) {
                 body.classList.add('theme-clouds');
-                tg?.setHeaderColor?.('#475569');
+                setTgColors('#475569', '#1e293b');
             } else if ([51, 53, 55, 61, 63, 65, 80, 81, 82, 95].includes(weatherCode)) {
                 body.classList.add('theme-rain');
-                tg?.setHeaderColor?.('#1e293b');
+                setTgColors('#1e293b', '#0f172a');
             } else {
                 body.classList.add('theme-fog');
-                tg?.setHeaderColor?.('#3f3f46');
+                setTgColors('#3f3f46', '#27272a');
             }
         }
 
@@ -1912,12 +2639,12 @@ def _build_miniapp_html() -> str:
 
         async function loadData() {
             setLoadingState(true);
-            const tgUser = tg?.initDataUnsafe?.user;
-            const tgId = tgUser?.id || '';
+            document.getElementById('dataErrorBanner')?.classList.add('hidden');
             const qDist = currentDistrictId ? `&district_id=${currentDistrictId}` : '';
+            const qStart = !currentDistrictId && startParam ? `&start_param=${encodeURIComponent(startParam)}` : '';
 
             try {
-                const res = await fetch(`/api/miniapp/data?lang=${currentLang}&telegram_id=${tgId}${qDist}`);
+                const res = await tgFetch(`/api/miniapp/data?lang=${currentLang}${qDist}${qStart}`);
                 if (!res.ok) throw new Error("HTTP error " + res.status);
                 const data = await res.json();
                 if (!currentDistrictId && data.district?.id) {
@@ -1930,23 +2657,19 @@ def _build_miniapp_html() -> str:
                         country: x.country || '',
                         is_home: x.is_home
                     }));
-                    try {
-                        localStorage.setItem('havo_saved_locations', JSON.stringify(formatted));
-                    } catch(e) {}
+                    cloudSet('havo_saved_locations', JSON.stringify(formatted));
                 }
                 renderUI(data);
 
-                // Agar foydalanuvchi biror marta ham hudud tanlamagan bo'lsa:
                 const hasSelected = data.has_selected_location || userSettings.home_district_id;
                 if (!hasSelected) {
                     setTimeout(() => {
                         openDistrictModal();
-                        const searchInput = document.getElementById('districtSearchInput');
-                        if (searchInput) searchInput.focus();
                     }, 400);
                 }
             } catch (err) {
                 console.error("MiniApp yuklashda xatolik:", err);
+                document.getElementById('dataErrorBanner')?.classList.remove('hidden');
             } finally {
                 setLoadingState(false);
             }
@@ -1956,7 +2679,6 @@ def _build_miniapp_html() -> str:
             const { district, air, weather, hourly, weekly } = data;
             const t = I18N[currentLang] || I18N.uz;
 
-            // 1. District (faqat birinchi qismini olamiz)
             const rawDistName = district.short_name || district.name || '';
             document.getElementById('currentDistrictName').textContent = rawDistName.split(',')[0].trim();
             if (data.has_selected_location || localStorage.getItem('havo_current_district_id')) {
@@ -1964,7 +2686,6 @@ def _build_miniapp_html() -> str:
             }
             updateCurrentDistrictIcon();
 
-            // 2. Weather Hero (3D Volumetric Icon)
             const nowH = new Date().getHours();
             const isNight = (weather.is_day !== undefined) ? !weather.is_day : (nowH < 6 || nowH >= 20);
             const heroIconEl = document.getElementById('weatherIconHero');
@@ -1976,10 +2697,8 @@ def _build_miniapp_html() -> str:
             document.getElementById('tempRange').textContent = `${t.max}: ${Math.round(weather.temp_max)}° • ${t.min}: ${Math.round(weather.temp_min)}°`;
             document.getElementById('feelsLike').textContent = `${t.feelsLike}: ${Math.round(weather.feels_like)}°`;
 
-            // Weather theme
             setWeatherTheme(weather.weather_code, isNight);
 
-            // 3. AQI Card & Center Gauge Icon
             document.getElementById('aqiNumber').textContent = air.aqi;
             const badge = document.getElementById('aqiLevelBadge');
             badge.textContent = air.level_name;
@@ -1987,7 +2706,6 @@ def _build_miniapp_html() -> str:
             badge.style.color = air.color;
             badge.style.borderColor = `${air.color}50`;
 
-            // Smart Multi-Factor Recommendations (Kiyim, Tashqarida, Havo)
             if (data.smart_advice && data.smart_advice.items && data.smart_advice.items.length >= 3) {
                 const adv = data.smart_advice.items;
                 const cIcon = document.getElementById('advIconClothing');
@@ -2007,24 +2725,21 @@ def _build_miniapp_html() -> str:
                 if (hText) hText.textContent = air.advice;
             }
             document.getElementById('aqiUpdatedTime').textContent = air.updated_at || '--:--';
-            
+
             const aqiCenterIcon = document.getElementById('aqiGaugeCenterIcon');
             if (aqiCenterIcon) {
                 aqiCenterIcon.innerHTML = WeatherIcons.getAqiCenterLeaf(air.color);
             }
 
-            // AQI circular stroke (max 300 AQI for full circle, 251.2 dasharray)
             const circle = document.getElementById('aqiProgressCircle');
             const percent = Math.min(1, air.aqi / 300);
             const offset = 251.2 - (percent * 251.2);
             circle.style.stroke = air.color;
             circle.style.strokeDashoffset = offset;
 
-            // Pollutants
             document.getElementById('valPm25').innerHTML = `${air.pm2_5 !== null ? air.pm2_5 : '—'} <span class="text-[10px] text-white/60 font-normal">µg/m³</span>`;
             document.getElementById('valPm10').innerHTML = `${air.pm10 !== null ? air.pm10 : '—'} <span class="text-[10px] text-white/60 font-normal">µg/m³</span>`;
 
-            // 4. Hourly Forecast (3D Icons & Today vs Tomorrow clear differentiation)
             const hourlyEl = document.getElementById('hourlyContainer');
             if (hourly && hourly.length > 0) {
                 let seenTomorrow = false;
@@ -2037,7 +2752,7 @@ def _build_miniapp_html() -> str:
                     }
                     prevHour = hourNum;
                     const isTomorrow = item.is_tomorrow || seenTomorrow;
-                    const isItemNight = (hourNum < 6 || hourNum >= 20);
+                    const isItemNight = item.is_day !== undefined ? !item.is_day : (hourNum < 6 || hourNum >= 20);
 
                     let dayBadge = t.today;
                     let badgeClass = 'text-white/45 font-semibold';
@@ -2058,8 +2773,8 @@ def _build_miniapp_html() -> str:
                     return `
                     <div class="flex-shrink-0 w-[68px] py-2.5 px-1.5 rounded-2xl flex flex-col items-center justify-between text-center transition ${cardBg}">
                         <div class="flex flex-col items-center w-full leading-tight">
-                            <span class="text-[9px] ${badgeClass} uppercase tracking-tight truncate w-full">${dayBadge}</span>
-                            <span class="text-[11px] font-bold ${item.is_now ? 'text-white' : 'text-white/85'} mt-0.5">${item.is_now ? t.now : item.time}</span>
+                            <span class="text-[9px] ${badgeClass} uppercase tracking-tight truncate w-full">${escHtml(dayBadge)}</span>
+                            <span class="text-[11px] font-bold ${item.is_now ? 'text-white' : 'text-white/85'} mt-0.5">${escHtml(item.is_now ? t.now : item.time)}</span>
                         </div>
                         <div class="w-8 h-8 my-1 flex items-center justify-center">
                             ${hourlyIconSvg}
@@ -2071,7 +2786,6 @@ def _build_miniapp_html() -> str:
                 }).join('');
             }
 
-            // 5. Weekly Forecast (3D Icons & Dynamic for ANY temperature range)
             const weeklyEl = document.getElementById('weeklyContainer');
             if (weekly && weekly.length > 0) {
                 const allMin = Math.min(...weekly.map(d => d.temp_min));
@@ -2082,18 +2796,15 @@ def _build_miniapp_html() -> str:
                     let leftPct = Math.round(((day.temp_min - allMin) / range) * 100);
                     let widthPct = Math.round(((day.temp_max - day.temp_min) / range) * 100);
 
-                    // Elegant minimum bar width (16%) so narrow ranges (e.g. 12°-13°) look clean and rounded
                     widthPct = Math.max(16, widthPct);
                     if (leftPct + widthPct > 100) {
                         leftPct = Math.max(0, 100 - widthPct);
                     }
 
-                    // Live current temp dot on "Today" row (Apple Weather signature feature)
                     let dotHtml = '';
                     if (idx === 0) {
                         const cur = Number(weather.temp);
                         const clamped = Math.min(day.temp_max, Math.max(day.temp_min, cur));
-                        // Position across the full week range track
                         const trackDotPct = range > 0 ? ((clamped - allMin) / range) * 100 : 50;
                         const safePct = Math.max(1, Math.min(99, trackDotPct));
 
@@ -2111,7 +2822,7 @@ def _build_miniapp_html() -> str:
 
                     return `
                     <div class="py-2.5 flex items-center justify-between text-xs font-medium">
-                        <span class="w-16 font-semibold truncate ${isToday ? 'text-sky-300 font-bold' : 'text-white'}">${dayLabel}</span>
+                        <span class="w-16 font-semibold truncate ${isToday ? 'text-sky-300 font-bold' : 'text-white'}">${escHtml(dayLabel)}</span>
                         <div class="w-8 h-8 flex items-center justify-center flex-shrink-0">
                             ${weeklyIconSvg}
                         </div>
@@ -2126,7 +2837,6 @@ def _build_miniapp_html() -> str:
                 }).join('');
             }
 
-            // 6. Bento Grid Cards
             document.getElementById('valWindSpeed').textContent = weather.wind_speed;
             document.getElementById('valWindDir').textContent = weather.wind_dir || weather.wind_direction;
             document.getElementById('valWindCompass').textContent = `${weather.wind_deg}°`;
@@ -2151,19 +2861,19 @@ def _build_miniapp_html() -> str:
         }
 
         async function loadDistrictsList() {
-            const tgUser = tg?.initDataUnsafe?.user;
-            const tgId = tgUser?.id || '';
             try {
-                const res = await fetch(`/api/miniapp/districts?lang=${currentLang}&telegram_id=${tgId}`);
+                const res = await tgFetch(`/api/miniapp/districts?lang=${currentLang}`);
                 allDistricts = await res.json();
                 updateCurrentDistrictIcon();
                 updateStaticTexts();
+                if (activeModal === 'district' && !(document.getElementById('districtSearchInput')?.value || '').trim()) {
+                    renderLocationsDrawer();
+                }
             } catch(e) {
                 console.error("Hududlar ro'yxatini yuklashda xatolik:", e);
             }
         }
 
-        // --- Modern Saved Locations & Home Management ---
         function getSavedLocations() {
             try {
                 const raw = localStorage.getItem('havo_saved_locations');
@@ -2183,19 +2893,14 @@ def _build_miniapp_html() -> str:
             list = list.filter(x => Number(x.id) !== Number(item.id));
             list.unshift({ id: item.id, name: shortName });
             if (list.length > 8) list = list.slice(0, 8);
-            try {
-                localStorage.setItem('havo_saved_locations', JSON.stringify(list));
-            } catch(e) {}
+            cloudSet('havo_saved_locations', JSON.stringify(list));
 
-            const tgUser = tg?.initDataUnsafe?.user;
-            const tgId = tgUser?.id;
-            if (tgId) {
+            if (tg?.initData) {
                 try {
-                    await fetch('/api/miniapp/locations/save', {
+                    await tgFetch('/api/miniapp/locations/save', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({
-                            telegram_id: tgId,
                             district_id: Number(item.id),
                             is_home: false
                         })
@@ -2209,20 +2914,15 @@ def _build_miniapp_html() -> str:
             haptic('light');
             let list = getSavedLocations();
             list = list.filter(x => Number(x.id) !== Number(id));
-            try {
-                localStorage.setItem('havo_saved_locations', JSON.stringify(list));
-            } catch(e) {}
+            cloudSet('havo_saved_locations', JSON.stringify(list));
             renderLocationsDrawer();
 
-            const tgUser = tg?.initDataUnsafe?.user;
-            const tgId = tgUser?.id;
-            if (tgId) {
+            if (tg?.initData) {
                 try {
-                    await fetch('/api/miniapp/locations/delete', {
+                    await tgFetch('/api/miniapp/locations/delete', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({
-                            telegram_id: tgId,
                             district_id: Number(id)
                         })
                     });
@@ -2244,6 +2944,12 @@ def _build_miniapp_html() -> str:
             }
         }
 
+        function switchDistrictTab(tab) {
+            haptic('selection');
+            currentTab = tab;
+            renderLocationsDrawer();
+        }
+
         function renderLocationsDrawer() {
             const t = I18N[currentLang] || I18N.uz;
             const container = document.getElementById('districtListScroll');
@@ -2256,76 +2962,165 @@ def _build_miniapp_html() -> str:
             const savedList = getSavedLocations();
             let html = '';
 
-            // 1. Home Section
             html += `
             <div class="mb-3">
                 <div class="text-[10px] font-bold text-amber-300 uppercase tracking-wider px-1 pb-1.5 flex items-center gap-1.5">
                     <span class="w-3.5 h-3.5 text-amber-300 flex items-center justify-center">${AppIcons.home}</span>
-                    <span>${t.myHomeTitle}</span>
+                    <span>${escHtml(t.myHomeTitle)}</span>
                 </div>`;
 
             if (homeId && homeName && homeName !== '—') {
                 const isHomeCurrent = Number(homeId) === Number(currentDistrictId);
                 html += `
-                <div onclick="selectDistrict(${homeId})" class="p-3 rounded-2xl bg-gradient-to-r from-amber-500/20 via-sky-600/20 to-indigo-600/20 border border-amber-400/40 flex items-center justify-between cursor-pointer active:scale-98 transition shadow-sm">
+                <div onclick="selectDistrict(${Number(homeId)})" class="p-3 rounded-2xl bg-gradient-to-r from-amber-500/20 via-sky-600/20 to-indigo-600/20 border border-amber-400/40 flex items-center justify-between cursor-pointer active:scale-98 transition shadow-sm">
                     <div class="flex items-center gap-3">
                         <span class="w-8 h-8 rounded-xl bg-amber-400/25 text-amber-300 flex items-center justify-center flex-shrink-0">
                             ${AppIcons.home}
                         </span>
                         <div>
-                            <div class="text-sm font-bold text-white">${homeName}</div>
-                            <div class="text-[10px] text-amber-200/80">${t.homeSubtitle}</div>
+                            <div class="text-sm font-bold text-white">${escHtml(homeName)}</div>
+                            <div class="text-[10px] text-amber-200/80">${escHtml(t.homeSubtitle)}</div>
                         </div>
                     </div>
-                    ${isHomeCurrent ? `<span class="text-xs px-2.5 py-1 rounded-full bg-amber-400/30 text-amber-200 border border-amber-400/40 font-bold">${t.activeBadge}</span>` : `<span class="text-xs text-sky-300 font-semibold">${t.select}</span>`}
+                    ${isHomeCurrent ? `<span class="text-xs px-2.5 py-1 rounded-full bg-amber-400/30 text-amber-200 border border-amber-400/40 font-bold">${escHtml(t.activeBadge)}</span>` : `<span class="text-xs text-sky-300 font-semibold">${escHtml(t.select)}</span>`}
                 </div>`;
             } else {
                 html += `
                 <div class="p-3 rounded-2xl bg-white/5 border border-white/10 flex items-center justify-between text-white/50 text-xs">
                     <div class="flex items-center gap-2.5">
                         <span class="w-6 h-6 rounded-lg bg-white/10 text-white/40 flex items-center justify-center flex-shrink-0">${AppIcons.home}</span>
-                        <span>${t.noHomeSet} — ${t.setHomeHint}</span>
+                        <span>${escHtml(t.noHomeSet)} — ${escHtml(t.setHomeHint)}</span>
                     </div>
                 </div>`;
             }
             html += `</div>`;
 
-            // 2. Saved / Recent Locations
-            html += `
-            <div>
-                <div class="text-[10px] font-bold text-sky-400 uppercase tracking-wider px-1 pb-1.5 flex items-center gap-1.5">
-                    <span class="w-3.5 h-3.5 text-sky-400 flex items-center justify-center">${AppIcons.pin}</span>
-                    <span>${t.savedLocationsTitle}</span>
-                </div>
-                <div class="flex flex-col gap-1.5">`;
+            if (savedList.length > 0) {
+                html += `
+                <div class="mb-3">
+                    <div class="text-[10px] font-bold text-sky-400 uppercase tracking-wider px-1 pb-1.5 flex items-center gap-1.5">
+                        <span class="w-3.5 h-3.5 text-sky-400 flex items-center justify-center">${AppIcons.pin}</span>
+                        <span>${escHtml(t.savedLocationsTitle)}</span>
+                    </div>
+                    <div class="flex flex-col gap-1.5">`;
 
-            if (savedList.length === 0) {
-                html += `<div class="text-center py-6 text-white/40 text-xs">${t.noSavedLocations}</div>`;
-            } else {
                 html += savedList.map(item => {
                     const isCur = Number(item.id) === Number(currentDistrictId);
                     const isThisHome = homeId && (Number(item.id) === Number(homeId));
                     return `
-                    <div onclick="selectDistrict(${item.id})" class="p-3 rounded-xl flex items-center justify-between transition cursor-pointer ${isCur ? 'bg-sky-600/40 border border-sky-400/50 font-bold' : 'bg-white/5 hover:bg-white/10 text-white/80'}">
+                    <div onclick="selectDistrict(${Number(item.id)})" class="p-3 rounded-xl flex items-center justify-between transition cursor-pointer ${isCur ? 'bg-sky-600/40 border border-sky-400/50 font-bold' : 'bg-white/5 hover:bg-white/10 text-white/80'}">
                         <div class="flex items-center gap-2.5 truncate">
                             <span class="w-4 h-4 ${isThisHome ? 'text-amber-300' : 'text-rose-400'} flex items-center justify-center flex-shrink-0">
                                 ${isThisHome ? AppIcons.home : AppIcons.pin}
                             </span>
-                            <span class="text-sm font-semibold truncate">${item.name}</span>
+                            <span class="text-sm font-semibold truncate">${escHtml(item.name)}</span>
                         </div>
                         <div class="flex items-center gap-2 flex-shrink-0">
-                            ${isCur ? `<span class="text-xs px-2 py-0.5 rounded-full bg-sky-400/30 text-sky-200 border border-sky-400/40 font-bold">${t.activeBadge}</span>` : `<span class="text-white/30 text-xs">${t.select}</span>`}
-                            <button onclick="removeLocationFromList(event, ${item.id})" title="O'chirish" class="w-6 h-6 rounded-lg bg-white/5 hover:bg-red-500/20 text-white/40 hover:text-red-300 flex items-center justify-center transition">✕</button>
+                            ${isCur ? `<span class="text-xs px-2 py-0.5 rounded-full bg-sky-400/30 text-sky-200 border border-sky-400/40 font-bold">${escHtml(t.activeBadge)}</span>` : `<span class="text-white/30 text-xs">${escHtml(t.select)}</span>`}
+                            <button onclick="removeLocationFromList(event, ${Number(item.id)})" title="O'chirish" class="w-6 h-6 rounded-lg bg-white/5 hover:bg-red-500/20 text-white/40 hover:text-red-300 flex items-center justify-center transition">✕</button>
                         </div>
                     </div>`;
                 }).join('');
+
+                html += `</div></div>`;
             }
 
-            html += `
-                </div>
-            </div>`;
+            const cityList = allDistricts.city || [];
+            const regionList = allDistricts.regions || [];
+            const activeList = currentTab === 'regions' ? regionList : cityList;
+            if (cityList.length > 0 || regionList.length > 0) {
+                html += `
+                <div class="mt-1">
+                    <div class="grid grid-cols-2 gap-1.5 bg-white/5 p-1 rounded-xl border border-white/10 mb-2">
+                        <button onclick="switchDistrictTab('city')" class="py-1.5 rounded-lg text-[11px] font-bold transition ${currentTab === 'city' ? 'bg-sky-600 text-white shadow' : 'text-white/60 hover:text-white'}">${escHtml(t.tabCity)}</button>
+                        <button onclick="switchDistrictTab('regions')" class="py-1.5 rounded-lg text-[11px] font-bold transition ${currentTab === 'regions' ? 'bg-sky-600 text-white shadow' : 'text-white/60 hover:text-white'}">${escHtml(t.tabRegions)}</button>
+                    </div>
+                    <div class="grid grid-cols-2 gap-1.5">`;
+
+                html += activeList.map(d => {
+                    const isCur = Number(d.id) === Number(currentDistrictId);
+                    return `
+                    <button onclick="selectDistrict(${Number(d.id)})" class="px-3 py-2 rounded-xl text-left text-xs font-semibold truncate transition border ${isCur ? 'bg-sky-600/40 border-sky-400/50 text-white' : 'bg-white/5 hover:bg-white/10 border-white/10 text-white/80'}">
+                        ${escHtml(d.name)}
+                    </button>`;
+                }).join('');
+
+                html += `</div></div>`;
+            }
 
             container.innerHTML = html;
+        }
+
+        async function getCoordsViaTelegramOrBrowser() {
+            if (tgSupports('8.0') && tg?.LocationManager) {
+                try {
+                    await new Promise((resolve) => {
+                        if (tg.LocationManager.isInited) return resolve();
+                        tg.LocationManager.init(() => resolve());
+                    });
+                    if (tg.LocationManager.isLocationAvailable) {
+                        const loc = await new Promise((resolve, reject) => {
+                            tg.LocationManager.getLocation((data) => {
+                                if (data && typeof data.latitude === 'number' && typeof data.longitude === 'number') {
+                                    resolve({ lat: data.latitude, lon: data.longitude });
+                                } else {
+                                    reject(new Error('Location denied'));
+                                }
+                            });
+                        });
+                        return loc;
+                    }
+                } catch (e) {
+                    console.warn('Telegram LocationManager fallback:', e);
+                }
+            }
+            if (navigator.geolocation) {
+                return await new Promise((resolve, reject) => {
+                    navigator.geolocation.getCurrentPosition(
+                        (pos) => resolve({ lat: pos.coords.latitude, lon: pos.coords.longitude }),
+                        (err) => reject(err),
+                        { enableHighAccuracy: false, timeout: 8000 }
+                    );
+                });
+            }
+            throw new Error('Geolocation not supported');
+        }
+
+        async function detectMyLocation() {
+            const t = I18N[currentLang] || I18N.uz;
+            const btn = document.getElementById('btnDetectGps');
+            const lbl = document.getElementById('lblDetectGps');
+            haptic('light');
+            if (btn) btn.disabled = true;
+            if (lbl) lbl.textContent = t.detectingGps;
+            try {
+                const coords = await getCoordsViaTelegramOrBrowser();
+                const res = await tgFetch(`/api/miniapp/select-coords?lang=${currentLang}`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ lat: coords.lat, lon: coords.lon })
+                });
+                if (res.ok) {
+                    const data = await res.json();
+                    if (data.district?.id) {
+                        currentDistrictId = data.district.id;
+                        cloudSet('havo_current_district_id', data.district.id);
+                        saveLocationToList({ id: data.district.id, name: data.district.short_name || data.district.name });
+                        updateCurrentDistrictIcon();
+                        closeDistrictModal();
+                        loadData();
+                        return;
+                    }
+                }
+            } catch (e) {
+                console.warn('GPS location error:', e);
+                try {
+                    if (tgSupports('6.2')) tg?.showAlert?.(t.gpsUnavailable);
+                } catch(_) {}
+            } finally {
+                if (btn) btn.disabled = false;
+                if (lbl) lbl.textContent = t.detectGps;
+            }
         }
 
         let searchDebounceTimer = null;
@@ -2348,7 +3143,7 @@ def _build_miniapp_html() -> str:
 
             searchDebounceTimer = setTimeout(async () => {
                 try {
-                    const res = await fetch(`/api/miniapp/search?q=${encodeURIComponent(query)}&lang=${currentLang}`);
+                    const res = await tgFetch(`/api/miniapp/search?q=${encodeURIComponent(query)}&lang=${currentLang}`);
                     if (res.ok) {
                         globalSearchResults = await res.json();
                     } else {
@@ -2369,14 +3164,14 @@ def _build_miniapp_html() -> str:
             if (!container) return;
 
             if (globalSearchResults.length === 0) {
-                container.innerHTML = `<div class="text-center py-8 text-white/40 text-xs">${t.notFound}</div>`;
+                container.innerHTML = `<div class="text-center py-8 text-white/40 text-xs">${escHtml(t.notFound)}</div>`;
                 return;
             }
 
             let html = `
             <div class="text-[10px] font-bold text-amber-300 uppercase tracking-wider px-1 pt-1 pb-1 flex items-center gap-1.5">
                 <span class="w-3.5 h-3.5 text-sky-400 flex items-center justify-center">${AppIcons.globe}</span>
-                <span>${t.globalResultsTitle}</span>
+                <span>${escHtml(t.globalResultsTitle)}</span>
             </div>
             <div class="flex flex-col gap-2">`;
 
@@ -2390,18 +3185,18 @@ def _build_miniapp_html() -> str:
                             ${AppIcons.globe}
                         </span>
                         <div class="truncate">
-                            <div class="text-xs font-bold text-white truncate">${shortCity}</div>
-                            <div class="text-[10px] text-white/50 truncate">${subtitle}</div>
+                            <div class="text-xs font-bold text-white truncate">${escHtml(shortCity)}</div>
+                            <div class="text-[10px] text-white/50 truncate">${escHtml(subtitle)}</div>
                         </div>
                     </div>
                     <div class="flex items-center gap-1.5 flex-shrink-0">
-                        <button onclick="selectAndSetHome(${idx})" title="${t.setAsHome}" class="px-2.5 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/40 border border-amber-400/40 text-[11px] font-bold text-amber-300 flex items-center gap-1 active:scale-95 transition">
+                        <button onclick="selectAndSetHome(${idx})" title="${escHtml(t.setAsHome)}" class="px-2.5 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/40 border border-amber-400/40 text-[11px] font-bold text-amber-300 flex items-center gap-1 active:scale-95 transition">
                             <span class="w-3.5 h-3.5 flex items-center justify-center">${AppIcons.home}</span>
-                            <span>${t.setAsHome}</span>
+                            <span>${escHtml(t.setAsHome)}</span>
                         </button>
-                        <button onclick="selectAndSaveLocation(${idx})" title="${t.saveLocation}" class="px-2.5 py-1.5 rounded-xl bg-sky-500/20 hover:bg-sky-500/40 border border-sky-400/40 text-[11px] font-bold text-sky-300 flex items-center gap-1 active:scale-95 transition">
+                        <button onclick="selectAndSaveLocation(${idx})" title="${escHtml(t.saveLocation)}" class="px-2.5 py-1.5 rounded-xl bg-sky-500/20 hover:bg-sky-500/40 border border-sky-400/40 text-[11px] font-bold text-sky-300 flex items-center gap-1 active:scale-95 transition">
                             <span class="w-3.5 h-3.5 flex items-center justify-center">${AppIcons.plus}</span>
-                            <span>${t.saveLocation}</span>
+                            <span>${escHtml(t.saveLocation)}</span>
                         </button>
                     </div>
                 </div>`;
@@ -2415,20 +3210,18 @@ def _build_miniapp_html() -> str:
             haptic('medium');
             const loc = globalSearchResults[idx];
             if (!loc) return;
-            const tgUser = tg?.initDataUnsafe?.user;
-            const tgId = tgUser?.id;
 
             try {
-                const res = await fetch(`/api/miniapp/select-location?lang=${currentLang}`, {
+                const res = await tgFetch(`/api/miniapp/select-location?lang=${currentLang}`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(Object.assign({ telegram_id: tgId, set_as_home: true }, loc))
+                    body: JSON.stringify(Object.assign({ set_as_home: true }, loc))
                 });
                 if (res.ok) {
                     const data = await res.json();
                     if (data.district) {
                         currentDistrictId = data.district.id;
-                        try { localStorage.setItem('havo_current_district_id', data.district.id); } catch(e) {}
+                        cloudSet('havo_current_district_id', data.district.id);
                         userSettings.home_district_id = data.district.id;
                         userSettings.home_district_name = data.district.short_name || data.district.name;
                         userSettings.district_id = data.district.id;
@@ -2450,20 +3243,18 @@ def _build_miniapp_html() -> str:
             haptic('medium');
             const loc = globalSearchResults[idx];
             if (!loc) return;
-            const tgUser = tg?.initDataUnsafe?.user;
-            const tgId = tgUser?.id;
 
             try {
-                const res = await fetch(`/api/miniapp/select-location?lang=${currentLang}`, {
+                const res = await tgFetch(`/api/miniapp/select-location?lang=${currentLang}`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(Object.assign({ telegram_id: tgId, set_as_home: false }, loc))
+                    body: JSON.stringify(Object.assign({ set_as_home: false }, loc))
                 });
                 if (res.ok) {
                     const data = await res.json();
                     if (data.district) {
                         currentDistrictId = data.district.id;
-                        try { localStorage.setItem('havo_current_district_id', data.district.id); } catch(e) {}
+                        cloudSet('havo_current_district_id', data.district.id);
                         userSettings.district_id = data.district.id;
                         saveLocationToList({ id: data.district.id, name: data.district.short_name });
                         updateCurrentDistrictIcon();
@@ -2482,10 +3273,9 @@ def _build_miniapp_html() -> str:
         function selectDistrict(id) {
             haptic('medium');
             currentDistrictId = id;
-            try { localStorage.setItem('havo_current_district_id', id); } catch(e) {}
-            const tgUser = tg?.initDataUnsafe?.user;
-            if (tgUser?.id) {
-                saveSettings({ district_id: id });
+            cloudSet('havo_current_district_id', id);
+            if (tg?.initData) {
+                saveSettings({ district_id: Number(id) });
             }
             updateCurrentDistrictIcon();
             closeDistrictModal();
@@ -2503,6 +3293,8 @@ def _build_miniapp_html() -> str:
 
             const modal = document.getElementById('districtModal');
             const card = document.getElementById('districtModalCard');
+            activeModal = 'district';
+            syncTelegramBackButton();
             modal.classList.remove('hidden');
             setTimeout(() => {
                 modal.classList.remove('opacity-0');
@@ -2514,6 +3306,8 @@ def _build_miniapp_html() -> str:
             haptic('light');
             const modal = document.getElementById('districtModal');
             const card = document.getElementById('districtModalCard');
+            if (activeModal === 'district') activeModal = null;
+            syncTelegramBackButton();
             modal.classList.add('opacity-0');
             card.classList.add('translate-y-full');
             setTimeout(() => {
@@ -2524,6 +3318,10 @@ def _build_miniapp_html() -> str:
         function changeLang(lang) {
             haptic('selection');
             currentLang = lang;
+            cloudSet('ekoradar_lang', lang);
+            if (tg?.initData) {
+                saveSettings({ language: lang });
+            }
             updateStaticTexts();
             loadDistrictsList();
             loadUserSettings();
@@ -2544,7 +3342,6 @@ def _build_miniapp_html() -> str:
             }
         }
 
-        // Close modals on outside backdrop click
         document.getElementById('districtModal')?.addEventListener('click', (e) => {
             if (e.target.id === 'districtModal') closeDistrictModal();
         });
@@ -2552,8 +3349,17 @@ def _build_miniapp_html() -> str:
             if (e.target.id === 'settingsModal') closeSettingsModal();
         });
 
-        // Initialize on load
-        window.addEventListener('DOMContentLoaded', () => {
+        window.addEventListener('DOMContentLoaded', async () => {
+            try {
+                const cloudLang = await cloudGet('ekoradar_lang');
+                if (cloudLang && ['uz', 'ru', 'en'].includes(cloudLang)) {
+                    currentLang = cloudLang;
+                }
+                if (!startParam && !currentDistrictId) {
+                    const cloudDist = await cloudGet('havo_current_district_id');
+                    if (cloudDist) currentDistrictId = cloudDist;
+                }
+            } catch(e) {}
             try { updateStaticTexts(); } catch(e) { console.error('updateStaticTexts error:', e); }
             try { loadDistrictsList(); } catch(e) { console.error('loadDistrictsList error:', e); }
             try { loadUserSettings(); } catch(e) { console.error('loadUserSettings error:', e); }

@@ -120,6 +120,8 @@ class CurrentWeather:
     sunset: datetime | None
     recorded_at: datetime
     timezone_offset: int = 18000  # Shift in seconds from UTC (18000 = UTC+5 Tashkent)
+    uv_index: float | None = None
+    is_day: bool | None = None
 
     @property
     def tz(self) -> timezone:
@@ -154,6 +156,8 @@ class CurrentWeather:
             "sunset": self.sunset.isoformat() if self.sunset else None,
             "recorded_at": self.recorded_at.isoformat(),
             "timezone_offset": self.timezone_offset,
+            "uv_index": self.uv_index,
+            "is_day": self.is_day,
         }
         return json.dumps(data)
 
@@ -181,6 +185,8 @@ class CurrentWeather:
             sunset=sunset,
             recorded_at=recorded_at,
             timezone_offset=int(d.get("timezone_offset", 18000)),
+            uv_index=float(d["uv_index"]) if d.get("uv_index") is not None else None,
+            is_day=bool(d["is_day"]) if d.get("is_day") is not None else None,
         )
 
 
@@ -290,7 +296,7 @@ async def fetch_current_weather_open_meteo(
         params={
             "latitude": lat,
             "longitude": lon,
-            "current": "temperature_2m,relative_humidity_2m,apparent_temperature,surface_pressure,wind_speed_10m,wind_direction_10m,weather_code",
+            "current": "temperature_2m,relative_humidity_2m,apparent_temperature,surface_pressure,wind_speed_10m,wind_direction_10m,weather_code,is_day,uv_index",
             "daily": "temperature_2m_max,temperature_2m_min,sunrise,sunset",
             "timezone": "auto",
         },
@@ -328,6 +334,9 @@ async def fetch_current_weather_open_meteo(
         except Exception:
             pass
 
+    uv_raw = current.get("uv_index")
+    is_day_raw = current.get("is_day")
+
     return CurrentWeather(
         temp=round(float(current["temperature_2m"]), 1),
         feels_like=round(float(current.get("apparent_temperature", current["temperature_2m"])), 1),
@@ -344,6 +353,8 @@ async def fetch_current_weather_open_meteo(
         sunset=sunset,
         recorded_at=datetime.now(UTC),
         timezone_offset=timezone_offset,
+        uv_index=round(float(uv_raw), 1) if uv_raw is not None else None,
+        is_day=bool(is_day_raw) if is_day_raw is not None else None,
     )
 
 

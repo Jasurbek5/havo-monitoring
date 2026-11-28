@@ -21,6 +21,8 @@ async def test_miniapp_html_endpoint():
         assert "WeatherIcons" in res.text
         assert "AppIcons" in res.text
         assert "aqiGaugeCenterIcon" in res.text
+        assert "cdn.tailwindcss.com" not in res.text
+        assert "<style>" in res.text
 
 
 @pytest.mark.asyncio
@@ -47,11 +49,13 @@ async def test_miniapp_data_endpoint(seeded, session_factory):
             assert "Chilonzor" in data["district"]["name"]
             assert "aqi" in data["air"]
             assert "temp" in data["weather"]
+            assert "is_day" in data["weather"]
             assert "hourly" in data
             assert "weekly" in data
             if data["hourly"]:
                 assert "is_tomorrow" in data["hourly"][0]
                 assert "weather_code" in data["hourly"][0]
+                assert "is_day" in data["hourly"][0]
             if data["weekly"]:
                 assert "weather_code" in data["weekly"][0]
 
@@ -68,18 +72,20 @@ async def test_miniapp_settings_endpoint(seeded, session_factory):
             assert data["alert_enabled"] is True
             assert data["daily_digest"] is False
 
-            # 2. Update settings via POST
+            # 2. Update settings via POST (including language & timezone)
             update_payload = {
                 "telegram_id": 888888,
+                "language": "en",
                 "alert_enabled": False,
                 "daily_digest": True,
                 "digest_time": "08:00",
                 "timezone": "Asia/Tashkent",
             }
-            post_res = await client.post("/api/miniapp/settings?lang=uz", json=update_payload)
+            post_res = await client.post("/api/miniapp/settings?lang=en", json=update_payload)
             assert post_res.status_code == 200
             post_data = post_res.json()
             assert post_data["ok"] is True
+            assert post_data["settings"]["language"] == "en"
             assert post_data["settings"]["alert_enabled"] is False
             assert post_data["settings"]["daily_digest"] is True
             assert post_data["settings"]["digest_time"] == "08:00"
@@ -88,9 +94,69 @@ async def test_miniapp_settings_endpoint(seeded, session_factory):
             get_res = await client.get("/api/miniapp/settings?telegram_id=888888&lang=uz")
             assert get_res.status_code == 200
             saved = get_res.json()
+            assert saved["language"] == "en"
             assert saved["alert_enabled"] is False
             assert saved["daily_digest"] is True
             assert saved["digest_time"] == "08:00"
+
+            # 4. Invalid timezone or digest_time returns 422
+            bad_tz = await client.post(
+                "/api/miniapp/settings",
+                json={"telegram_id": 888888, "timezone": "Invalid/Zone"},
+            )
+            assert bad_tz.status_code == 422
+            bad_time = await client.post(
+                "/api/miniapp/settings",
+                json={"telegram_id": 888888, "digest_time": "25:99"},
+            )
+            assert bad_time.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_miniapp_init_data_hmac_enforcement(seeded, session_factory, monkeypatch):
+    import hashlib
+    import hmac
+    import json
+    import urllib.parse
+    from app.config import get_settings
+
+    bot_token = "123456:TEST-SECRET-TOKEN"
+    monkeypatch.setenv("BOT_TOKEN", bot_token)
+    get_settings.cache_clear()
+    if hasattr(app.state, "settings"):
+        delattr(app.state, "settings")
+
+    user_json = json.dumps({"id": 777123, "first_name": "Ali"}, separators=(",", ":"))
+    fields = {"auth_date": "1730000000", "query_id": "AAHdF6IQAAAAAN0XohDhrOrc", "user": user_json}
+    check_str = "\n".join(f"{k}={v}" for k, v in sorted(fields.items()))
+    secret_key = hmac.new(b"WebAppData", bot_token.encode("utf-8"), hashlib.sha256).digest()
+    sig = hmac.new(secret_key, check_str.encode("utf-8"), hashlib.sha256).hexdigest()
+    valid_init_data = urllib.parse.urlencode({**fields, "hash": sig})
+
+    try:
+        with patch.object(session_module, "_factory", session_factory):
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+                # 1. Missing X-Telegram-Init-Data when BOT_TOKEN is set -> 401
+                no_auth = await client.get("/api/miniapp/settings?telegram_id=777123")
+                assert no_auth.status_code == 401
+
+                # 2. Tampered initData -> 401
+                tampered = await client.get(
+                    "/api/miniapp/settings?telegram_id=777123",
+                    headers={"X-Telegram-Init-Data": valid_init_data[:-4] + "0000"},
+                )
+                assert tampered.status_code == 401
+
+                # 3. Valid HMAC initData -> 200 and ignores spoofed query telegram_id
+                ok_res = await client.get(
+                    "/api/miniapp/settings?telegram_id=999999",
+                    headers={"X-Telegram-Init-Data": valid_init_data},
+                )
+                assert ok_res.status_code == 200
+                assert ok_res.json()["telegram_id"] == 777123
+    finally:
+        monkeypatch.setenv("BOT_TOKEN", "")
+        get_settings.cache_clear()
 
 
 @pytest.mark.asyncio
@@ -135,3 +201,24 @@ async def test_miniapp_search_and_select_location(seeded, session_factory):
             assert "Istanbul" in sel_data["district"]["name"]
             assert sel_data["is_home"] is True
             assert sel_data["home_district_id"] == sel_data["district"]["id"]
+
+            # 3. Test select-coords GPS endpoint
+            with patch("app.api.miniapp.reverse_geocode") as mock_rev:
+                from app.services.geocoding import LocationResult
+                mock_rev.return_value = LocationResult(
+                    name_uz="Tokyo",
+                    name_ru="Токио",
+                    name_en="Tokyo",
+                    lat=35.6762,
+                    lon=139.6503,
+                    country="Japan",
+                )
+                coords_res = await client.post(
+                    "/api/miniapp/select-coords?lang=uz",
+                    json={"lat": 35.6762, "lon": 139.6503, "telegram_id": 888888, "set_as_home": False},
+                )
+                assert coords_res.status_code == 200
+                coords_data = coords_res.json()
+                assert coords_data["ok"] is True
+                assert "Tokyo" in coords_data["district"]["name"]
+

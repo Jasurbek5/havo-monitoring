@@ -24,6 +24,7 @@ class BroadcastResult:
     sent: int = 0
     failed: int = 0
     blocked: list[int] = field(default_factory=list)  # telegram_id lar
+    sent_ids: list[int] = field(default_factory=list)
 
 
 async def safe_send(bot: Bot, chat_id: int, text: str, *, retries: int = 2, **kwargs) -> SendStatus:
@@ -61,6 +62,7 @@ async def send_many(
         status = await safe_send(bot, chat_id, text, **item_kwargs)
         if status is SendStatus.OK:
             result.sent += 1
+            result.sent_ids.append(chat_id)
         elif status is SendStatus.BLOCKED:
             result.blocked.append(chat_id)
         else:
