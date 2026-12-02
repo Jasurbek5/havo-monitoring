@@ -200,9 +200,205 @@ def test_app_starts_in_lite_mode_with_only_sqlite(tmp_path, monkeypatch, provide
 
     with sqlite3.connect(db_file) as conn:
         assert conn.execute("select count(*) from districts").fetchone() == (25,)
+        assert conn.execute("select count(*) from complaint_templates").fetchone() == (9,)
         tables = {r[0] for r in conn.execute("select name from sqlite_master where type='table'")}
-    assert {"users", "districts", "complaints", "air_quality_logs", "admin_users"} <= tables
+    assert {
+        "users",
+        "districts",
+        "complaints",
+        "complaint_messages",
+        "complaint_templates",
+        "air_quality_logs",
+        "admin_users",
+    } <= tables
     assert provider.calls == 0
+
+
+def test_admin_complaints_templates_history_and_dedup(tmp_path, monkeypatch, provider):
+    from aiogram.exceptions import TelegramForbiddenError
+    from aiogram.methods import SendMessage
+    from app.models import Complaint, ComplaintCategory, ComplaintStatus
+
+    db_file = tmp_path / "complaints_admin.db"
+    monkeypatch.setenv("LITE_MODE", "true")
+    monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{db_file}")
+    monkeypatch.setenv("BOT_TOKEN", "123456:FAKE_TEST_TOKEN")
+    monkeypatch.setattr("app.api.main.build_provider", lambda settings: provider)
+    get_settings.cache_clear()
+
+    sent_calls: list[tuple[int, str]] = []
+    block_next_send = [False]
+
+    class FakeAdminBot:
+        async def send_message(self, chat_id: int, text: str, **kwargs):
+            if block_next_send[0]:
+                raise TelegramForbiddenError(
+                    method=SendMessage(chat_id=chat_id, text=text),
+                    message="Forbidden: bot was blocked by the user",
+                )
+            sent_calls.append((chat_id, text))
+            return None
+
+    try:
+        with TestClient(app) as client:
+            app.state.bot = FakeAdminBot()
+            from app.db.session import get_session_factory
+
+            async def _seed():
+                async with get_session_factory()() as s:
+                    u_active = User(
+                        telegram_id=1001,
+                        username="ali_uz",
+                        full_name="Ali Valiyev",
+                        language="ru",
+                        is_active=True,
+                    )
+                    u_blocked = User(
+                        telegram_id=1002,
+                        username="blocked_user",
+                        full_name=None,
+                        language="en",
+                        is_active=False,
+                    )
+                    s.add_all([u_active, u_blocked])
+                    await s.flush()
+                    c1 = Complaint(
+                        user_id=u_active.id,
+                        category=ComplaintCategory.BURNING,
+                        status=ComplaintStatus.NEW,
+                        lat=41.3,
+                        lon=69.2,
+                        location_is_approx=False,
+                        text="Chiqindi yoqilmoqda",
+                    )
+                    c2 = Complaint(
+                        user_id=u_blocked.id,
+                        category=ComplaintCategory.SMOKE_DUST,
+                        status=ComplaintStatus.NEW,
+                        lat=41.31,
+                        lon=69.21,
+                        location_is_approx=True,
+                        text="Tutun chiqyapti",
+                    )
+                    s.add_all([c1, c2])
+                    await s.commit()
+                    return c1.id, c2.id
+
+            c1_id, c2_id = asyncio.run(_seed())
+            auth = ("admin", "admin123")
+
+            # 1. HTML sahifada til, textarea, Tarix, Default xabarlar va faqat bloklagan userda qizil indikator
+            page = client.get("/admin/complaints", auth=auth)
+            assert page.status_code == 200
+            assert "Til: <strong>Русский</strong>" in page.text
+            assert "Til: <strong>English</strong>" in page.text
+            assert 'class="dispatch-textarea"' in page.text
+            assert "Default xabarlar" in page.text
+            assert f"Tarix (0)" in page.text
+            # Bloklanganlik indikatori faqat u_blocked (c2) qismida chiqishi kerak
+            c1_section = page.text.split(f'id="cmp-user-{c1_id}"')[1].split("</td>")[0]
+            c2_section = page.text.split(f'id="cmp-user-{c2_id}"')[1].split("</td>")[0]
+            assert "blocked-dot" not in c1_section
+            assert "Bloklagan" not in c1_section
+            assert "blocked-dot" in c2_section
+            assert "Bloklagan" in c2_section
+
+            # 2. Default shablonlarni olish va tahrirlash
+            tpl_resp = client.get("/admin/api/complaint-templates", auth=auth)
+            assert tpl_resp.status_code == 200
+            assert len(tpl_resp.json()["templates"]) == 9
+
+            upd_tpl = client.post(
+                "/admin/api/complaint-templates",
+                auth=auth,
+                json={
+                    "items": [
+                        {
+                            "status": "in_progress",
+                            "language": "ru",
+                            "body": "Шаблон в работе\nВторая строка",
+                        }
+                    ]
+                },
+            )
+            assert upd_tpl.status_code == 200
+
+            # 3. Izoh bo'sh holda status o'zgartirilsa -> user tilidagi default shablon ketadi
+            r1 = client.post(
+                f"/admin/api/complaints/{c1_id}",
+                auth=auth,
+                json={"status": "in_progress", "admin_note": "", "notify_user": True},
+            )
+            assert r1.status_code == 200
+            d1 = r1.json()
+            assert d1["notified"] is True
+            assert d1["used_default_template"] is True
+            assert d1["skipped_duplicate"] is False
+            assert d1["history_count"] == 1
+            assert len(sent_calls) == 1
+            assert "Шаблон в работе\nВторая строка" in sent_calls[0][1]
+
+            # 4. Qayta-qayta Saqlash bosilsa (o'zgarishsiz) -> takroriy xabar yuborilmaydi
+            r_dup = client.post(
+                f"/admin/api/complaints/{c1_id}",
+                auth=auth,
+                json={"status": "in_progress", "admin_note": "", "notify_user": True},
+            )
+            assert r_dup.status_code == 200
+            assert r_dup.json()["notified"] is False
+            assert r_dup.json()["skipped_duplicate"] is True
+            assert len(sent_calls) == 1
+
+            # 5. Yangi ko'p qatorli izoh yozib Saqlash -> Enterlar saqlangan holda yuboriladi
+            r2 = client.post(
+                f"/admin/api/complaints/{c1_id}",
+                auth=auth,
+                json={
+                    "status": "resolved",
+                    "admin_note": "1-qator\n\n2-qator <ok>",
+                    "notify_user": True,
+                },
+            )
+            assert r2.status_code == 200
+            assert r2.json()["notified"] is True
+            assert r2.json()["used_default_template"] is False
+            assert r2.json()["history_count"] == 2
+            assert len(sent_calls) == 2
+            assert "1-qator\n\n2-qator &lt;ok&gt;" in sent_calls[1][1]
+
+            # 6. Tarix API hammasini holati va matni bilan qaytaradi
+            hist = client.get(f"/admin/api/complaints/{c1_id}/messages", auth=auth)
+            assert hist.status_code == 200
+            msgs = hist.json()["messages"]
+            assert len(msgs) == 2
+            assert msgs[0]["status"] == "in_progress"
+            assert msgs[0]["is_default_template"] is True
+            assert msgs[0]["message_text"] == "Шаблон в работе\nВторая строка"
+            assert msgs[1]["status"] == "resolved"
+            assert msgs[1]["is_default_template"] is False
+            assert msgs[1]["message_text"] == "1-qator\n\n2-qator <ok>"
+
+            # 7. Foydalanuvchi yuborish vaqtida botni bloklagan bo'lsa is_active=False ga o'tadi
+            block_next_send[0] = True
+            r_blk = client.post(
+                f"/admin/api/complaints/{c1_id}",
+                auth=auth,
+                json={"status": "resolved", "admin_note": "Yana xabar", "notify_user": True},
+            )
+            assert r_blk.status_code == 200
+            assert r_blk.json()["notified"] is False
+            assert r_blk.json()["user_blocked"] is True
+            assert r_blk.json()["history_count"] == 3
+
+            page_after = client.get("/admin/complaints", auth=auth)
+            c1_after = page_after.text.split(f'id="cmp-user-{c1_id}"')[1].split("</td>")[0]
+            assert "blocked-dot" in c1_after
+            assert "Bloklagan" in c1_after
+    finally:
+        if hasattr(app.state, "bot"):
+            delattr(app.state, "bot")
+        get_settings.cache_clear()
+        asyncio.run(dispose_engine())
 
 
 @pytest.mark.parametrize("lite", [True, False])

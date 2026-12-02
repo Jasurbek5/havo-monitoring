@@ -47,12 +47,19 @@ def district_prompt_kb(lang: str) -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text=t(lang, "btn_send_location"), request_location=True)],
-            [KeyboardButton(text=t(lang, "btn_search_city"))],
+            [
+                KeyboardButton(text=t(lang, "btn_search_city")),
+                KeyboardButton(text=t(lang, "btn_choose_list")),
+            ],
             [KeyboardButton(text=t(lang, "btn_cancel"))],
         ],
         resize_keyboard=True,
         one_time_keyboard=True,
     )
+
+
+def cancel_loc_kb(lang: str) -> InlineKeyboardMarkup:
+    return _inline([[_btn(t(lang, "btn_cancel"), "loc:cancel")]])
 
 
 def search_results_kb(
@@ -118,8 +125,14 @@ def air_kb(
         [_btn(t(lang, "btn_today_weather"), f"weather:today:{district_id}")],
     ]
     if web_app_url:
-        label = "📱 Mini App (Interaktiv)" if lang == "uz" else ("📱 Mini App (Интерактив)" if lang == "ru" else "📱 Mini App (Interactive)")
-        rows.append([InlineKeyboardButton(text=label, web_app=WebAppInfo(url=f"{web_app_url}?district_id={district_id}&lang={lang}"))])
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=t(lang, "btn_miniapp"),
+                    web_app=WebAppInfo(url=f"{web_app_url}?district_id={district_id}&lang={lang}"),
+                )
+            ]
+        )
     if switch_district is not None:
         switch_label = (
             t(lang, "btn_switch_to_other", name=switch_district.name(lang))
@@ -155,8 +168,14 @@ def today_weather_kb(
         [_btn(t(lang, "btn_weekly_weather"), f"weather:week:{district_id}")],
     ]
     if web_app_url:
-        label = "📱 Mini App (Interaktiv)" if lang == "uz" else ("📱 Mini App (Интерактив)" if lang == "ru" else "📱 Mini App (Interactive)")
-        rows.append([InlineKeyboardButton(text=label, web_app=WebAppInfo(url=f"{web_app_url}?district_id={district_id}&lang={lang}"))])
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=t(lang, "btn_miniapp"),
+                    web_app=WebAppInfo(url=f"{web_app_url}?district_id={district_id}&lang={lang}"),
+                )
+            ]
+        )
     rows.append(
         [
             _btn(t(lang, "btn_back_to_air"), f"air:refresh:{district_id}"),
@@ -192,8 +211,14 @@ def weekly_weather_kb(
         [_btn(t(lang, "btn_back_to_today"), f"weather:today:{district_id}")],
     ]
     if web_app_url:
-        label = "📱 Mini App (Interaktiv)" if lang == "uz" else ("📱 Mini App (Интерактив)" if lang == "ru" else "📱 Mini App (Interactive)")
-        rows.append([InlineKeyboardButton(text=label, web_app=WebAppInfo(url=f"{web_app_url}?district_id={district_id}&lang={lang}"))])
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=t(lang, "btn_miniapp"),
+                    web_app=WebAppInfo(url=f"{web_app_url}?district_id={district_id}&lang={lang}"),
+                )
+            ]
+        )
     rows.append(
         [
             _btn(t(lang, "btn_back_to_air"), f"air:refresh:{district_id}"),
@@ -207,6 +232,28 @@ def weekly_weather_kb(
             else t(lang, "btn_switch_to_home", name=switch_district.name(lang))
         )
         rows.append([_btn(switch_label, f"weather:week:{switch_district.id}")])
+    return _inline(rows)
+
+
+def alert_kb(
+    lang: str,
+    district_id: int,
+    *,
+    web_app_url: str | None = None,
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = [
+        [_btn(t(lang, "btn_check_status"), f"air:refresh:{district_id}")],
+    ]
+    if web_app_url:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=t(lang, "btn_miniapp"),
+                    web_app=WebAppInfo(url=f"{web_app_url}?district_id={district_id}&lang={lang}"),
+                )
+            ]
+        )
+    rows.append([_btn(t(lang, "btn_mute_alerts"), "alert:mute")])
     return _inline(rows)
 
 
@@ -231,22 +278,28 @@ def timezone_display_name(tz_val: str, lang: str) -> str:
     return tz_val or t(lang, "tz_auto")
 
 
+def normalize_digest_time(raw: str | None) -> str:
+    val = (raw or "").strip()
+    if len(val) == 5 and val[2] == ":" and val[:2].isdigit() and val[3:].isdigit():
+        hh, mm = int(val[:2]), int(val[3:])
+        if 0 <= hh < 24 and 0 <= mm < 60:
+            return val
+    return "07:00"
+
+
 def settings_kb(user: User, lang: str) -> InlineKeyboardMarkup:
     def state(flag: bool) -> str:
         return t(lang, "state_on" if flag else "state_off")
 
-    home_name = user.home_district.name(lang) if user.home_district else "—"
-    digest_time = user.digest_time or "07:00"
-    user_tz = getattr(user, "timezone", "auto")
-    tz_label = timezone_display_name(user_tz, lang)
+    digest_time = normalize_digest_time(user.digest_time)
 
     return _inline(
         [
             [_btn(t(lang, "toggle_alert", state=state(user.alert_enabled)), "set:alert")],
             [_btn(t(lang, "toggle_digest", state=state(user.daily_digest)), "set:digest")],
             [_btn(t(lang, "toggle_time", time=digest_time), "set:time")],
-            [_btn(t(lang, "toggle_timezone", tz=tz_label), "set:tz")],
-            [_btn(t(lang, "toggle_home", name=home_name), "set:home")],
+            [_btn(t(lang, "toggle_timezone"), "set:tz")],
+            [_btn(t(lang, "toggle_home"), "set:home")],
         ]
     )
 

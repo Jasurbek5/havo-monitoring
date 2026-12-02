@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import or_, select
 
-from app.bot.keyboards import air_kb
+from app.bot.keyboards import air_kb, alert_kb
 from app.core.messages import format_alert_message, format_digest_message
 from app.models import District, User
 from app.services.air_quality import ProviderError, get_current_reading
@@ -91,10 +91,12 @@ async def _send_district_alert(district_id: int, aqi: int, pm2_5: float | None) 
                 )
             )
         ).all()
+        web_app_url = ctx.settings.miniapp_url or None
         messages = [
             (
                 user.telegram_id,
                 format_alert_message(user.language, district.name(user.language), aqi=aqi, pm2_5=pm2_5),
+                alert_kb(user.language, district.id, web_app_url=web_app_url),
             )
             for user in users
         ]
@@ -219,6 +221,7 @@ async def _send_daily_digest(
                     dist.id,
                     switch_district=switch_dist,
                     is_home=is_home,
+                    web_app_url=ctx.settings.miniapp_url or None,
                 )
                 text = format_digest_message(
                     user.language,

@@ -190,7 +190,7 @@ async def test_full_onboarding_in_russian(env):
     await env.say("/start")
     await env.press("lang:ru")
     assert (await env.user()).language == "ru"
-    assert "Здравствуйте" in env.texts()[-2] and "геолокацию" in env.last_text()
+    assert "Здравствуйте" in env.last_text() and "геолокацию" in env.last_text()
 
     chilonzor = await env.district("chilonzor")
     await env.send_location(chilonzor.lat + 0.002, chilonzor.lon)
@@ -208,7 +208,7 @@ async def test_full_onboarding_in_english(env):
     await env.say("/start")
     await env.press("lang:en")
     assert (await env.user()).language == "en"
-    assert "Hello" in env.texts()[-2] and "location" in env.last_text().lower()
+    assert "Hello" in env.last_text() and "location" in env.last_text().lower()
 
     chilonzor = await env.district("chilonzor")
     await env.send_location(chilonzor.lat + 0.002, chilonzor.lon)
@@ -313,6 +313,19 @@ async def test_toggle_requires_district(env):
     await env.press("set:digest")
     assert (await env.user()).daily_digest is False
     assert any(toast.show_alert for toast in env.toasts())
+
+
+async def test_pick_digest_time_preserves_hh_mm(env):
+    await env.onboard()
+    await env.press("time:pick:07:30")
+    user = await env.user()
+    assert user.digest_time == "07:30"
+    assert any("07:30" in (toast.text or "") and "<b>" not in (toast.text or "") for toast in env.toasts())
+
+    await env.press("set:time")
+    markup = env.edits()[-1].reply_markup
+    labels = [b.text for row in markup.inline_keyboard for b in row]
+    assert "✓ 07:30" in labels
 
 
 # --- Murojaat (FSM) ----------------------------------------------------------

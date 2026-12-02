@@ -27,7 +27,14 @@ async def cmd_start(message: Message, state: FSMContext, user: User, lang: str) 
         # Yangi foydalanuvchi: avval til, keyin hudud
         await message.answer(t(lang, "choose_language"), reply_markup=language_kb())
         return
-    await message.answer(t(lang, "welcome_back"), reply_markup=main_menu_kb(lang))
+    active_district = user.district or user.home_district
+    if active_district is not None:
+        await message.answer(
+            t(lang, "welcome_back_district", district=active_district.name(lang)),
+            reply_markup=main_menu_kb(lang),
+        )
+    else:
+        await message.answer(t(lang, "welcome_back"), reply_markup=main_menu_kb(lang))
 
 
 @router.callback_query(F.data.startswith("lang:"))
@@ -45,8 +52,10 @@ async def on_language(call: CallbackQuery, user: User) -> None:
 
     await safe_delete_message(call.message)
     if user.district_id is None:
-        await call.message.answer(t(new_lang, "welcome"))
-        await call.message.answer(t(new_lang, "ask_district"), reply_markup=district_prompt_kb(new_lang))
+        await call.message.answer(
+            t(new_lang, "welcome_ask_district"),
+            reply_markup=district_prompt_kb(new_lang),
+        )
     else:
         await call.message.answer(t(new_lang, "lang_set"), reply_markup=main_menu_kb(new_lang))
     await call.answer()

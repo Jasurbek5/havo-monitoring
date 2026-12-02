@@ -10,6 +10,9 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from typing import Literal
+
+from aiogram.exceptions import TelegramForbiddenError
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
@@ -26,10 +29,21 @@ from app.models import (
     AirQualityLog,
     Complaint,
     ComplaintCategory,
+    ComplaintDeliveryStatus,
+    ComplaintMessage,
     ComplaintStatus,
     District,
     DistrictKind,
     User,
+)
+from app.services.complaints import (
+    build_complaint_telegram_message,
+    get_complaint_templates,
+    get_template_body,
+    normalize_lang,
+    normalize_multiline_text,
+    record_complaint_message,
+    update_complaint_templates,
 )
 
 log = logging.getLogger(__name__)
@@ -98,6 +112,22 @@ def _category_tone(category: ComplaintCategory) -> str:
         ComplaintCategory.TREE_CUTTING: "ok",
         ComplaintCategory.OTHER: "muted",
     }.get(category, "muted")
+
+
+def _complaint_status_label(cmp_status: ComplaintStatus) -> str:
+    return {
+        ComplaintStatus.NEW: "Yangi",
+        ComplaintStatus.IN_PROGRESS: "Ko'rib chiqilmoqda",
+        ComplaintStatus.RESOLVED: "Hal qilindi",
+    }.get(cmp_status, cmp_status.value)
+
+
+def _complaint_status_tone(cmp_status: ComplaintStatus) -> str:
+    return {
+        ComplaintStatus.NEW: "danger",
+        ComplaintStatus.IN_PROGRESS: "info",
+        ComplaintStatus.RESOLVED: "ok",
+    }.get(cmp_status, "muted")
 
 
 def _aqi_meta(aqi: int | None) -> tuple[str, str, int]:
@@ -225,7 +255,7 @@ def _render_shell(
         .mono {{ font-family: var(--font-mono); font-variant-numeric: tabular-nums; }}
 
         a {{ color: inherit; }}
-        button, input, select {{ font: inherit; color: inherit; }}
+        button, input, select, textarea {{ font: inherit; color: inherit; }}
         :focus-visible {{
             outline: 2px solid var(--accent);
             outline-offset: 2px;
@@ -784,28 +814,58 @@ def _render_shell(
         .aqi-fill.danger {{ background: var(--danger); }}
         .aqi-fill.muted {{ background: var(--line-strong); }}
 
+        .user-head-line {{
+            display: inline-flex;
+            align-items: center;
+            gap: 7px;
+        }}
+        .blocked-dot {{
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: var(--danger);
+            flex-shrink: 0;
+            display: inline-block;
+        }}
+
         /* Complaint Inline Dispatch Form */
         .dispatch-box {{
             display: flex;
             flex-direction: column;
             gap: 8px;
-            min-width: 245px;
+            min-width: 270px;
         }}
-        .dispatch-input {{
+        .dispatch-textarea {{
             width: 100%;
-            min-height: 36px;
-            padding: 6px 10px;
+            min-height: 74px;
+            padding: 8px 10px;
             border: 1px solid var(--line);
             border-radius: var(--radius-sm);
             background: var(--surface-sub);
             color: var(--ink);
+            font: inherit;
             font-size: 0.82rem;
+            line-height: 1.45;
+            resize: vertical;
+            white-space: pre-wrap;
+        }}
+        .dispatch-textarea:focus {{
+            border-color: var(--accent);
+            background: var(--surface);
+            outline: none;
         }}
         .dispatch-row {{
             display: flex;
             align-items: center;
             justify-content: space-between;
             gap: 8px;
+            flex-wrap: wrap;
+        }}
+        .dispatch-actions {{
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            flex-wrap: wrap;
         }}
         .check-lbl {{
             display: inline-flex;
@@ -871,6 +931,9 @@ def _render_shell(
             width: 100%;
             padding: 16px;
         }}
+        .modal-card.modal-wide {{
+            max-width: 780px;
+        }}
         .modal-head {{
             display: flex;
             align-items: center;
@@ -882,6 +945,71 @@ def _render_shell(
         .modal-body {{
             padding-top: 12px;
             text-align: center;
+        }}
+        .modal-body.modal-body-left {{
+            text-align: left;
+            max-height: 70vh;
+            overflow-y: auto;
+        }}
+        .modal-foot {{
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            padding-top: 14px;
+            margin-top: 14px;
+            border-top: 1px solid var(--line);
+            flex-wrap: wrap;
+        }}
+        .history-list {{
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+        }}
+        .history-item {{
+            padding: 12px 14px;
+            border: 1px solid var(--line);
+            border-radius: var(--radius-sm);
+            background: var(--surface-sub);
+        }}
+        .history-meta {{
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            flex-wrap: wrap;
+            font-size: 0.78rem;
+            color: var(--ink-2);
+            margin-bottom: 8px;
+        }}
+        .history-meta-left {{
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            flex-wrap: wrap;
+        }}
+        .history-text {{
+            font-size: 0.86rem;
+            color: var(--ink);
+            white-space: pre-wrap;
+            word-break: break-word;
+            line-height: 1.5;
+        }}
+        .tpl-group {{
+            display: flex;
+            flex-direction: column;
+            gap: 14px;
+            margin-top: 14px;
+        }}
+        .tpl-field {{
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+        }}
+        .tpl-field label {{
+            font-size: 0.82rem;
+            font-weight: 600;
+            color: var(--ink);
         }}
         .modal-body img {{
             max-width: 100%;
@@ -975,7 +1103,9 @@ def _render_shell(
                 margin-bottom: 6px;
             }}
             .cell-meta {{ justify-content: flex-end; }}
+            .user-head-line {{ justify-content: flex-end; }}
             .dispatch-box {{ min-width: 0; width: 100%; }}
+            .dispatch-textarea {{ min-height: 88px; }}
             .aqi-meter {{ min-width: 140px; }}
         }}
 
@@ -1396,9 +1526,29 @@ def _render_complaints_html(
             tg_url = f"https://t.me/{u.username}" if u.username else f"tg://user?id={u.telegram_id}"
             display_name = u.full_name or (f"@{u.username}" if u.username else f"ID {u.telegram_id}")
             tg_sub = f"@{u.username}" if u.username else f"ID {u.telegram_id}"
+            lang_txt = _lang_name(u.language)
+            is_blocked = not u.is_active
+            blocked_dot = (
+                '<span class="blocked-dot" title="Foydalanuvchi botni bloklagan" aria-hidden="true"></span>'
+                if is_blocked
+                else ""
+            )
+            blocked_meta = (
+                '<span aria-hidden="true">·</span>'
+                '<span class="state-danger blocked-lbl" style="font-weight:600;">Bloklagan</span>'
+                if is_blocked
+                else ""
+            )
             user_cell = (
-                f'<div class="cell-primary">{html.escape(display_name)}</div>'
-                f'<div class="cell-meta"><a href="{tg_url}" target="_blank" class="link-clean mono">{html.escape(tg_sub)}</a></div>'
+                f'<div id="cmp-user-{c.id}" data-blocked="{"1" if is_blocked else "0"}">'
+                f'<div class="cell-primary user-head-line">{blocked_dot}<span>{html.escape(display_name)}</span></div>'
+                f'<div class="cell-meta">'
+                f'<a href="{tg_url}" target="_blank" class="link-clean mono">{html.escape(tg_sub)}</a>'
+                f'<span aria-hidden="true">·</span>'
+                f'<span>Til: <strong>{html.escape(lang_txt)}</strong></span>'
+                f'{blocked_meta}'
+                f'</div>'
+                f'</div>'
             )
         else:
             user_cell = '<span class="state-muted">Anonim</span>'
@@ -1418,6 +1568,7 @@ def _render_complaints_html(
         cat_tone = _category_tone(c.category)
         created_str = _format_dt(c.created_at, tz)
         note_val = html.escape(c.admin_note or "")
+        msg_count = len(getattr(c, "messages", []) or [])
 
         sel_new = "selected" if c.status == ComplaintStatus.NEW else ""
         sel_prog = "selected" if c.status == ComplaintStatus.IN_PROGRESS else ""
@@ -1425,7 +1576,8 @@ def _render_complaints_html(
 
         search_blob = (
             f"{c.id} {dist_name.lower()} {c.text.lower()} {(c.admin_note or '').lower()} "
-            f"{u.telegram_id if u else ''} {(u.username or '').lower() if u else ''} {(u.full_name or '').lower() if u else ''}"
+            f"{u.telegram_id if u else ''} {(u.username or '').lower() if u else ''} "
+            f"{(u.full_name or '').lower() if u else ''} {(u.language or '').lower() if u else ''}"
         )
 
         rows_html.append(f"""
@@ -1445,7 +1597,7 @@ def _render_complaints_html(
             </td>
             <td data-label="Turi va tavsif" class="cell-block">
                 <div class="state-text state-{cat_tone}" style="margin-bottom:4px;">{html.escape(cat_label)}</div>
-                <div style="color:var(--ink);font-size:0.86rem;max-width:340px;white-space:normal;word-break:break-word;">{html.escape(c.text)}</div>
+                <div style="color:var(--ink);font-size:0.86rem;max-width:340px;white-space:pre-wrap;word-break:break-word;">{html.escape(c.text)}</div>
                 {photo_btn}
             </td>
             <td data-label="Boshqaruv" class="cell-block">
@@ -1455,12 +1607,15 @@ def _render_complaints_html(
                         <option value="in_progress" {sel_prog}>Ko'rib chiqilmoqda</option>
                         <option value="resolved" {sel_res}>Hal qilindi</option>
                     </select>
-                    <input type="text" id="note-{c.id}" class="dispatch-input" value="{note_val}" placeholder="Admin izohi...">
+                    <textarea id="note-{c.id}" class="dispatch-textarea" rows="3" placeholder="Admin izohi (bo'sh bo'lsa default xabar yuboriladi)...">{note_val}</textarea>
                     <div class="dispatch-row">
                         <label class="check-lbl">
                             <input type="checkbox" id="notify-{c.id}" checked> Xabar yuborish
                         </label>
-                        <button type="button" class="btn btn-primary btn-sm" onclick="saveComplaint({c.id}, this)">Saqlash</button>
+                        <div class="dispatch-actions">
+                            <button type="button" id="history-btn-{c.id}" class="btn btn-sm" onclick="openHistoryModal({c.id})">Tarix ({msg_count})</button>
+                            <button type="button" class="btn btn-primary btn-sm" onclick="saveComplaint({c.id}, this)">Saqlash</button>
+                        </div>
                     </div>
                     <div id="msg-{c.id}" class="save-msg"></div>
                 </div>
@@ -1491,22 +1646,22 @@ def _render_complaints_html(
         <section class="metric-strip" aria-label="Murojaatlar statistikasi">
             <div class="metric-cell">
                 <span class="metric-label">Jami murojaatlar</span>
-                <span class="metric-val">{total}</span>
+                <span class="metric-val" id="metricTotal">{total}</span>
                 <span class="metric-sub">Barcha qabul qilinganlar</span>
             </div>
             <div class="metric-cell">
                 <span class="metric-label">Yangi</span>
-                <span class="metric-val" style="color:var(--danger);">{new_count}</span>
+                <span class="metric-val" id="metricNew" style="color:var(--danger);">{new_count}</span>
                 <span class="metric-sub">Ko'rib chiqish kutilmoqda</span>
             </div>
             <div class="metric-cell">
                 <span class="metric-label">Ko'rib chiqilmoqda</span>
-                <span class="metric-val" style="color:var(--info);">{in_progress_count}</span>
+                <span class="metric-val" id="metricProg" style="color:var(--info);">{in_progress_count}</span>
                 <span class="metric-sub">Mas'ul jarayonda</span>
             </div>
             <div class="metric-cell">
                 <span class="metric-label">Hal qilindi</span>
-                <span class="metric-val" style="color:var(--ok);">{resolved_count}</span>
+                <span class="metric-val" id="metricRes" style="color:var(--ok);">{resolved_count}</span>
                 <span class="metric-sub">Yopilgan murojaatlar</span>
             </div>
         </section>
@@ -1515,7 +1670,7 @@ def _render_complaints_html(
             <div class="toolbar">
                 <div class="search-wrap">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-                    <input id="cmpSearch" class="search-input" type="search" placeholder="ID, foydalanuvchi, hudud yoki matn..." oninput="filterComplaints()">
+                    <input id="cmpSearch" class="search-input" type="search" placeholder="ID, foydalanuvchi, til, hudud yoki matn..." oninput="filterComplaints()">
                 </div>
                 <div class="toolbar-filters">
                     <div class="segmented" role="group" aria-label="Holat bo'yicha filtr">
@@ -1533,6 +1688,7 @@ def _render_complaints_html(
                         <option value="tree_cutting">Daraxt kesish</option>
                         <option value="other">Boshqa</option>
                     </select>
+                    <button type="button" class="btn btn-sm" onclick="openTemplatesModal()">Default xabarlar</button>
                 </div>
             </div>
 
@@ -1571,10 +1727,70 @@ def _render_complaints_html(
                 </div>
             </div>
         </div>
+
+        <div id="historyModal" class="modal" onclick="if (event.target.id === 'historyModal') closeHistoryModal()">
+            <div class="modal-card modal-wide">
+                <div class="modal-head">
+                    <strong id="historyModalTitle">Yuborilgan xabarlar tarixi</strong>
+                    <button type="button" class="btn btn-sm" onclick="closeHistoryModal()">Yopish</button>
+                </div>
+                <div class="modal-body modal-body-left" id="historyModalBody">
+                    <div class="state-muted">Yuklanmoqda...</div>
+                </div>
+            </div>
+        </div>
+
+        <div id="templatesModal" class="modal" onclick="if (event.target.id === 'templatesModal') closeTemplatesModal()">
+            <div class="modal-card modal-wide">
+                <div class="modal-head">
+                    <strong>Holatlar bo'yicha default xabar shablonlari</strong>
+                    <button type="button" class="btn btn-sm" onclick="closeTemplatesModal()">Yopish</button>
+                </div>
+                <div class="modal-body modal-body-left">
+                    <p style="font-size:0.84rem;color:var(--ink-2);margin-bottom:12px;">
+                        Admin holatni o'zgartirib, izoh maydoniga yangi matn yozmasdan saqlaganda foydalanuvchiga uning tiliga mos quyidagi xabar yuboriladi.
+                    </p>
+                    <div class="segmented" role="tablist" aria-label="Shablon tili">
+                        <button type="button" class="seg-btn active" data-tpl-lang="uz" onclick="switchTemplateLang('uz', this)">O'zbekcha</button>
+                        <button type="button" class="seg-btn" data-tpl-lang="ru" onclick="switchTemplateLang('ru', this)">Русский</button>
+                        <button type="button" class="seg-btn" data-tpl-lang="en" onclick="switchTemplateLang('en', this)">English</button>
+                    </div>
+                    <div id="tplLoading" style="padding:20px 0;color:var(--ink-3);font-size:0.86rem;">Yuklanmoqda...</div>
+                    <div id="tplFields" class="tpl-group" style="display:none;">
+                        <div class="tpl-field">
+                            <label for="tpl-new">Yangi holatiga o'tganda</label>
+                            <textarea id="tpl-new" class="dispatch-textarea" rows="3" oninput="syncCurrentTemplateField('new', this.value)"></textarea>
+                        </div>
+                        <div class="tpl-field">
+                            <label for="tpl-in_progress">Ko'rib chiqilmoqda holatiga o'tganda</label>
+                            <textarea id="tpl-in_progress" class="dispatch-textarea" rows="3" oninput="syncCurrentTemplateField('in_progress', this.value)"></textarea>
+                        </div>
+                        <div class="tpl-field">
+                            <label for="tpl-resolved">Hal qilindi holatiga o'tganda</label>
+                            <textarea id="tpl-resolved" class="dispatch-textarea" rows="3" oninput="syncCurrentTemplateField('resolved', this.value)"></textarea>
+                        </div>
+                    </div>
+                    <div class="modal-foot">
+                        <div id="tplSaveMsg" class="save-msg"></div>
+                        <div class="dispatch-actions">
+                            <button type="button" class="btn btn-sm" onclick="closeTemplatesModal()">Bekor qilish</button>
+                            <button type="button" id="tplSaveBtn" class="btn btn-primary btn-sm" onclick="saveTemplates()">Shablonlarni saqlash</button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
     """
 
     extra_script = """<script>
         var cmpStatusFilter = 'all';
+        var activeTplLang = 'uz';
+        var tplCache = {
+            uz: { new: '', in_progress: '', resolved: '' },
+            ru: { new: '', in_progress: '', resolved: '' },
+            en: { new: '', in_progress: '', resolved: '' }
+        };
+
         function setCmpStatus(val, btn) {
             cmpStatusFilter = val;
             btn.parentElement.querySelectorAll('.seg-btn').forEach(function (b) { b.classList.remove('active'); });
@@ -1595,6 +1811,45 @@ def _render_complaints_html(
                 if (show) visible++;
             });
             document.getElementById('cmpVisible').textContent = visible;
+        }
+        function refreshComplaintMetrics() {
+            var rows = document.querySelectorAll('#complaintsBody tr[data-status]');
+            var cnt = { new: 0, in_progress: 0, resolved: 0 };
+            rows.forEach(function (row) {
+                var st = row.getAttribute('data-status');
+                if (cnt.hasOwnProperty(st)) cnt[st]++;
+            });
+            var mNew = document.getElementById('metricNew');
+            var mProg = document.getElementById('metricProg');
+            var mRes = document.getElementById('metricRes');
+            if (mNew) mNew.textContent = cnt.new;
+            if (mProg) mProg.textContent = cnt.in_progress;
+            if (mRes) mRes.textContent = cnt.resolved;
+        }
+        function markUserBlockedUI(id) {
+            var box = document.getElementById('cmp-user-' + id);
+            if (!box || box.getAttribute('data-blocked') === '1') return;
+            box.setAttribute('data-blocked', '1');
+            var head = box.querySelector('.user-head-line');
+            if (head && !head.querySelector('.blocked-dot')) {
+                var dot = document.createElement('span');
+                dot.className = 'blocked-dot';
+                dot.title = 'Foydalanuvchi botni bloklagan';
+                dot.setAttribute('aria-hidden', 'true');
+                head.insertBefore(dot, head.firstChild);
+            }
+            var meta = box.querySelector('.cell-meta');
+            if (meta && !meta.querySelector('.blocked-lbl')) {
+                var sep = document.createElement('span');
+                sep.setAttribute('aria-hidden', 'true');
+                sep.textContent = '·';
+                var lbl = document.createElement('span');
+                lbl.className = 'state-danger blocked-lbl';
+                lbl.style.fontWeight = '600';
+                lbl.textContent = 'Bloklagan';
+                meta.appendChild(sep);
+                meta.appendChild(lbl);
+            }
         }
         function openPhotoModal(url, id) {
             var img = document.getElementById('photoModalImg');
@@ -1617,14 +1872,217 @@ def _render_complaints_html(
             document.getElementById('photoModal').classList.remove('open');
             document.getElementById('photoModalImg').src = '';
         }
+        function closeHistoryModal() {
+            document.getElementById('historyModal').classList.remove('open');
+        }
+        async function openHistoryModal(id) {
+            var modal = document.getElementById('historyModal');
+            var body = document.getElementById('historyModalBody');
+            document.getElementById('historyModalTitle').textContent = 'Murojaat #' + id + ' — yuborilgan xabarlar tarixi';
+            body.innerHTML = '<div class="state-muted">Yuklanmoqda...</div>';
+            modal.classList.add('open');
+            try {
+                var res = await fetch('/admin/api/complaints/' + id + '/messages');
+                var data = await res.json();
+                if (!res.ok) {
+                    body.innerHTML = '';
+                    var errDiv = document.createElement('div');
+                    errDiv.className = 'state-danger';
+                    errDiv.textContent = data.detail || 'Tarixni yuklab bo\\'lmadi';
+                    body.appendChild(errDiv);
+                    return;
+                }
+                var items = data.messages || [];
+                if (!items.length) {
+                    body.innerHTML = '';
+                    var empty = document.createElement('div');
+                    empty.className = 'empty-box';
+                    empty.style.padding = '28px 12px';
+                    var h3 = document.createElement('h3');
+                    h3.textContent = 'Xabarlar tarixi bo\\'sh';
+                    var p = document.createElement('p');
+                    p.textContent = 'Bu murojaat bo\\'yicha hali foydalanuvchiga xabar yuborilmagan.';
+                    empty.appendChild(h3);
+                    empty.appendChild(p);
+                    body.appendChild(empty);
+                    return;
+                }
+                var list = document.createElement('div');
+                list.className = 'history-list';
+                items.forEach(function (item) {
+                    var card = document.createElement('div');
+                    card.className = 'history-item';
+
+                    var meta = document.createElement('div');
+                    meta.className = 'history-meta';
+
+                    var left = document.createElement('div');
+                    left.className = 'history-meta-left';
+
+                    var stSpan = document.createElement('strong');
+                    stSpan.className = 'state-' + (item.status_tone || 'muted');
+                    stSpan.textContent = item.status_label || item.status;
+
+                    var sep1 = document.createElement('span');
+                    sep1.setAttribute('aria-hidden', 'true');
+                    sep1.textContent = '·';
+
+                    var kindSpan = document.createElement('span');
+                    kindSpan.textContent = item.is_default_template ? 'Default shablon' : 'Maxsus izoh';
+
+                    var sep2 = document.createElement('span');
+                    sep2.setAttribute('aria-hidden', 'true');
+                    sep2.textContent = '·';
+
+                    var langSpan = document.createElement('span');
+                    langSpan.textContent = item.language_label || item.language;
+
+                    var sep3 = document.createElement('span');
+                    sep3.setAttribute('aria-hidden', 'true');
+                    sep3.textContent = '·';
+
+                    var delivSpan = document.createElement('span');
+                    if (item.delivery_status === 'sent') {
+                        delivSpan.className = 'state-ok';
+                        delivSpan.textContent = 'Yuborildi';
+                    } else if (item.delivery_status === 'blocked') {
+                        delivSpan.className = 'state-danger';
+                        delivSpan.textContent = 'Bloklagan';
+                    } else {
+                        delivSpan.className = 'state-warn';
+                        delivSpan.textContent = 'Yuborilmadi';
+                    }
+
+                    left.appendChild(stSpan);
+                    left.appendChild(sep1);
+                    left.appendChild(kindSpan);
+                    left.appendChild(sep2);
+                    left.appendChild(langSpan);
+                    left.appendChild(sep3);
+                    left.appendChild(delivSpan);
+
+                    var timeSpan = document.createElement('span');
+                    timeSpan.className = 'tabular';
+                    timeSpan.textContent = item.created_at || '—';
+
+                    meta.appendChild(left);
+                    meta.appendChild(timeSpan);
+
+                    var textDiv = document.createElement('div');
+                    textDiv.className = 'history-text';
+                    textDiv.textContent = item.message_text || '';
+
+                    card.appendChild(meta);
+                    card.appendChild(textDiv);
+                    list.appendChild(card);
+                });
+                body.innerHTML = '';
+                body.appendChild(list);
+            } catch (e) {
+                body.innerHTML = '<div class="state-danger">Tarmoq xatoligi</div>';
+            }
+        }
+        function closeTemplatesModal() {
+            document.getElementById('templatesModal').classList.remove('open');
+        }
+        function renderTemplateFields() {
+            var map = tplCache[activeTplLang] || {};
+            document.getElementById('tpl-new').value = map.new || '';
+            document.getElementById('tpl-in_progress').value = map.in_progress || '';
+            document.getElementById('tpl-resolved').value = map.resolved || '';
+        }
+        function switchTemplateLang(lang, btn) {
+            activeTplLang = lang;
+            btn.parentElement.querySelectorAll('.seg-btn').forEach(function (b) { b.classList.remove('active'); });
+            btn.classList.add('active');
+            renderTemplateFields();
+        }
+        function syncCurrentTemplateField(cmpStatus, val) {
+            if (!tplCache[activeTplLang]) tplCache[activeTplLang] = {};
+            tplCache[activeTplLang][cmpStatus] = val;
+        }
+        async function openTemplatesModal() {
+            var modal = document.getElementById('templatesModal');
+            var loadingEl = document.getElementById('tplLoading');
+            var fieldsEl = document.getElementById('tplFields');
+            var msgEl = document.getElementById('tplSaveMsg');
+            msgEl.textContent = '';
+            loadingEl.style.display = 'block';
+            fieldsEl.style.display = 'none';
+            modal.classList.add('open');
+            try {
+                var res = await fetch('/admin/api/complaint-templates');
+                var data = await res.json();
+                if (!res.ok) {
+                    loadingEl.textContent = data.detail || 'Shablonlarni yuklab bo\\'lmadi';
+                    return;
+                }
+                (data.templates || []).forEach(function (item) {
+                    if (!tplCache[item.language]) tplCache[item.language] = {};
+                    tplCache[item.language][item.status] = item.body || '';
+                });
+                loadingEl.style.display = 'none';
+                fieldsEl.style.display = 'flex';
+                renderTemplateFields();
+            } catch (e) {
+                loadingEl.textContent = 'Tarmoq xatoligi';
+            }
+        }
+        async function saveTemplates() {
+            var btn = document.getElementById('tplSaveBtn');
+            var msgEl = document.getElementById('tplSaveMsg');
+            btn.disabled = true;
+            msgEl.style.color = 'var(--ink-3)';
+            msgEl.textContent = 'Saqlanmoqda...';
+            var items = [];
+            ['uz', 'ru', 'en'].forEach(function (lang) {
+                ['new', 'in_progress', 'resolved'].forEach(function (st) {
+                    items.push({
+                        language: lang,
+                        status: st,
+                        body: (tplCache[lang] && tplCache[lang][st]) || ''
+                    });
+                });
+            });
+            try {
+                var res = await fetch('/admin/api/complaint-templates', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ items: items })
+                });
+                var data = await res.json();
+                if (res.ok && data.ok) {
+                    (data.templates || []).forEach(function (item) {
+                        if (!tplCache[item.language]) tplCache[item.language] = {};
+                        tplCache[item.language][item.status] = item.body || '';
+                    });
+                    renderTemplateFields();
+                    msgEl.style.color = 'var(--ok)';
+                    msgEl.textContent = 'Barcha shablonlar saqlandi';
+                } else {
+                    msgEl.style.color = 'var(--danger)';
+                    msgEl.textContent = data.detail || 'Saqlashda xatolik';
+                }
+            } catch (e) {
+                msgEl.style.color = 'var(--danger)';
+                msgEl.textContent = 'Tarmoq xatoligi';
+            } finally {
+                btn.disabled = false;
+            }
+        }
         document.addEventListener('keydown', function (e) {
-            if (e.key === 'Escape') closePhotoModal();
+            if (e.key === 'Escape') {
+                closePhotoModal();
+                closeHistoryModal();
+                closeTemplatesModal();
+            }
         });
         async function saveComplaint(id, btn) {
             var status = document.getElementById('status-' + id).value;
             var adminNote = document.getElementById('note-' + id).value;
             var notifyUser = document.getElementById('notify-' + id).checked;
             var msgEl = document.getElementById('msg-' + id);
+            var histBtn = document.getElementById('history-btn-' + id);
             btn.disabled = true;
             msgEl.style.color = 'var(--ink-3)';
             msgEl.textContent = 'Saqlanmoqda...';
@@ -1636,9 +2094,32 @@ def _render_complaints_html(
                 });
                 var data = await res.json();
                 if (res.ok && data.ok) {
-                    msgEl.style.color = 'var(--ok)';
-                    msgEl.textContent = data.notified ? 'Saqlandi va xabar yuborildi' : 'Saqlandi';
+                    if (typeof data.history_count === 'number' && histBtn) {
+                        histBtn.textContent = 'Tarix (' + data.history_count + ')';
+                    }
                     btn.closest('tr').setAttribute('data-status', status);
+                    refreshComplaintMetrics();
+                    if (data.user_blocked) {
+                        markUserBlockedUI(id);
+                    }
+                    if (data.skipped_duplicate) {
+                        msgEl.style.color = 'var(--ink-2)';
+                        msgEl.textContent = 'O\\'zgarish yo\\'q — xabar qayta yuborilmadi';
+                    } else if (data.user_blocked) {
+                        msgEl.style.color = 'var(--danger)';
+                        msgEl.textContent = 'Saqlandi · Foydalanuvchi botni bloklagan (xabar bormadi)';
+                    } else if (data.send_failed) {
+                        msgEl.style.color = 'var(--danger)';
+                        msgEl.textContent = 'Saqlandi, lekin xabar yuborishda xatolik';
+                    } else if (data.notified) {
+                        msgEl.style.color = 'var(--ok)';
+                        msgEl.textContent = data.used_default_template
+                            ? 'Saqlandi va default xabar yuborildi'
+                            : 'Saqlandi va xabar yuborildi';
+                    } else {
+                        msgEl.style.color = 'var(--ok)';
+                        msgEl.textContent = 'Saqlandi';
+                    }
                 } else {
                     msgEl.style.color = 'var(--danger)';
                     msgEl.textContent = data.detail || 'Xatolik yuz berdi';
@@ -2073,6 +2554,9 @@ async def admin_complaints_json(request: Request) -> JSONResponse:
             "user_telegram_id": c.user.telegram_id if c.user else None,
             "user_username": c.user.username if c.user else None,
             "user_full_name": c.user.full_name if c.user else None,
+            "user_language": c.user.language if c.user else None,
+            "user_is_active": c.user.is_active if c.user else None,
+            "history_count": len(getattr(c, "messages", []) or []),
             "created_at": _format_dt(c.created_at, settings.tz),
             "updated_at": _format_dt(c.updated_at, settings.tz),
         }
@@ -2090,54 +2574,113 @@ class ComplaintUpdateRequest(BaseModel):
     notify_user: bool = False
 
 
+class ComplaintTemplateItemRequest(BaseModel):
+    status: ComplaintStatus
+    language: Literal["uz", "ru", "en"]
+    body: str
+
+
+class ComplaintTemplatesUpdateRequest(BaseModel):
+    items: list[ComplaintTemplateItemRequest]
+
+
 @admin_router.post("/api/complaints/{complaint_id}")
 async def admin_update_complaint(
     complaint_id: int,
     body: ComplaintUpdateRequest,
     request: Request,
 ) -> JSONResponse:
-    """Murojaat holati va izohini yangilash hamda foydalanuvchiga Telegram orqali xabar berish."""
+    """Murojaat holati va izohini yangilash hamda kerak bo'lgandagina Telegram xabar yuborish."""
     settings = get_settings()
-    clean_note = body.admin_note.strip() if body.admin_note and body.admin_note.strip() else None
+    clean_note = normalize_multiline_text(body.admin_note)
+
+    notified = False
+    skipped_duplicate = False
+    used_default_template = False
+    user_blocked = False
+    send_failed = False
+    history_count = 0
 
     async with get_session_factory()() as session:
         complaint = await session.get(Complaint, complaint_id)
         if complaint is None:
             raise HTTPException(status_code=404, detail="Murojaat topilmadi")
 
-        complaint.status = body.status
-        complaint.admin_note = clean_note
-        await session.commit()
-        await session.refresh(complaint)
+        old_status = complaint.status
+        old_note = normalize_multiline_text(complaint.admin_note)
+        status_changed = body.status != old_status
+        note_changed = clean_note != old_note
+        history_count = len(getattr(complaint, "messages", []) or [])
+
+        if status_changed or note_changed:
+            complaint.status = body.status
+            complaint.admin_note = clean_note
+            await session.commit()
+            await session.refresh(complaint)
+
         target_user = complaint.user
 
-    notified = False
-    if body.notify_user and target_user and target_user.is_active and settings.bot_token:
-        lang = target_user.language or "uz"
-        status_label = t(lang, f"status_{body.status.value}")
-        note_line = (
-            t(lang, "cmp_admin_note_line", note=html.escape(clean_note))
-            if clean_note
-            else ""
-        )
-        msg_text = t(
-            lang,
-            "cmp_status_updated",
-            id=complaint_id,
-            status=status_label,
-            note=note_line,
-        )
-        app_bot = getattr(request.app.state, "bot", None)
-        bot = app_bot or create_bot(settings)
-        owns_bot = app_bot is None
-        try:
-            await bot.send_message(target_user.telegram_id, msg_text)
-            notified = True
-        except Exception as exc:
-            log.warning("Murojaat #%d xabarnomasi yuborilmadi: %r", complaint_id, exc)
-        finally:
-            if owns_bot:
-                await bot.session.close()
+        # Holat ham, izoh ham o'zgarmagan bo'lsa qayta-qayta xabar yubormaymiz
+        if body.notify_user and not status_changed and not note_changed:
+            skipped_duplicate = True
+        elif body.notify_user and ((note_changed and clean_note is not None) or status_changed):
+            if target_user is None or not settings.bot_token:
+                pass
+            elif not target_user.is_active:
+                user_blocked = True
+            else:
+                lang = normalize_lang(target_user.language)
+                if note_changed and clean_note is not None:
+                    used_default_template = False
+                    sent_body = clean_note
+                else:
+                    used_default_template = True
+                    sent_body = await get_template_body(session, body.status, lang)
+
+                msg_text = build_complaint_telegram_message(
+                    complaint_id=complaint_id,
+                    cmp_status=body.status,
+                    lang=lang,
+                    body_text=sent_body,
+                    is_default_template=used_default_template,
+                )
+
+                app_bot = getattr(request.app.state, "bot", None)
+                bot = app_bot or create_bot(settings)
+                owns_bot = app_bot is None
+                delivery_status = ComplaintDeliveryStatus.FAILED
+                try:
+                    await bot.send_message(target_user.telegram_id, msg_text)
+                    notified = True
+                    delivery_status = ComplaintDeliveryStatus.SENT
+                except TelegramForbiddenError:
+                    target_user.is_active = False
+                    user_blocked = True
+                    delivery_status = ComplaintDeliveryStatus.BLOCKED
+                    log.info(
+                        "Foydalanuvchi %s botni bloklagan (murojaat #%d)",
+                        target_user.telegram_id,
+                        complaint_id,
+                    )
+                except Exception as exc:
+                    send_failed = True
+                    delivery_status = ComplaintDeliveryStatus.FAILED
+                    log.warning("Murojaat #%d xabarnomasi yuborilmadi: %r", complaint_id, exc)
+                finally:
+                    if owns_bot:
+                        await bot.session.close()
+
+                await record_complaint_message(
+                    session,
+                    complaint_id=complaint_id,
+                    cmp_status=body.status,
+                    lang=lang,
+                    message_text=sent_body,
+                    is_default_template=used_default_template,
+                    delivery_status=delivery_status,
+                )
+                await session.commit()
+                history_count += 1
 
     return JSONResponse({
         "ok": True,
@@ -2145,6 +2688,92 @@ async def admin_update_complaint(
         "status": body.status.value,
         "admin_note": clean_note,
         "notified": notified,
+        "skipped_duplicate": skipped_duplicate,
+        "used_default_template": used_default_template,
+        "user_blocked": user_blocked,
+        "send_failed": send_failed,
+        "history_count": history_count,
+    })
+
+
+@admin_router.get("/api/complaints/{complaint_id}/messages")
+async def admin_complaint_messages(complaint_id: int, request: Request) -> JSONResponse:
+    """Murojaat bo'yicha yuborilgan xabarlar tarixini JSON formatida olish."""
+    settings = get_settings()
+    async with get_session_factory()() as session:
+        complaint = await session.get(Complaint, complaint_id)
+        if complaint is None:
+            raise HTTPException(status_code=404, detail="Murojaat topilmadi")
+        rows = (
+            await session.scalars(
+                select(ComplaintMessage)
+                .where(ComplaintMessage.complaint_id == complaint_id)
+                .order_by(ComplaintMessage.id.asc())
+            )
+        ).all()
+
+    return JSONResponse({
+        "complaint_id": complaint_id,
+        "messages": [
+            {
+                "id": item.id,
+                "status": item.status.value,
+                "status_label": _complaint_status_label(item.status),
+                "status_tone": _complaint_status_tone(item.status),
+                "language": item.language,
+                "language_label": _lang_name(item.language),
+                "message_text": item.message_text,
+                "is_default_template": item.is_default_template,
+                "delivery_status": item.delivery_status.value,
+                "created_at": _format_dt(item.created_at, settings.tz),
+            }
+            for item in rows
+        ],
+    })
+
+
+@admin_router.get("/api/complaint-templates")
+async def admin_get_complaint_templates(request: Request) -> JSONResponse:
+    """Holat va tillar bo'yicha default murojaat shablonlarini olish."""
+    settings = get_settings()
+    async with get_session_factory()() as session:
+        rows = await get_complaint_templates(session)
+
+    return JSONResponse({
+        "templates": [
+            {
+                "status": item.status.value,
+                "language": item.language,
+                "body": item.body,
+                "updated_at": _format_dt(item.updated_at, settings.tz),
+            }
+            for item in rows
+        ]
+    })
+
+
+@admin_router.post("/api/complaint-templates")
+async def admin_update_complaint_templates(
+    body: ComplaintTemplatesUpdateRequest,
+    request: Request,
+) -> JSONResponse:
+    """Holat va tillar bo'yicha default murojaat shablonlarini yangilash."""
+    settings = get_settings()
+    updates = [(item.status, item.language, item.body) for item in body.items]
+    async with get_session_factory()() as session:
+        rows = await update_complaint_templates(session, updates)
+
+    return JSONResponse({
+        "ok": True,
+        "templates": [
+            {
+                "status": item.status.value,
+                "language": item.language,
+                "body": item.body,
+                "updated_at": _format_dt(item.updated_at, settings.tz),
+            }
+            for item in rows
+        ],
     })
 
 

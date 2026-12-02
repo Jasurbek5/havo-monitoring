@@ -170,10 +170,10 @@ def format_full_weather_message(
         district=district_name,
         weather_emoji=weather.emoji,
         weather_desc=weather_desc,
-        temp=f"{weather.temp:+0.1f}",
-        feels_like=f"{weather.feels_like:+0.1f}",
-        temp_min=f"{weather.temp_min:+0.1f}",
-        temp_max=f"{weather.temp_max:+0.1f}",
+        temp=f"{weather.temp:+0.1f}".replace("+0.", "0.").replace("-0.", "-0."),
+        feels_like=_fmt_deg(weather.feels_like),
+        temp_min=_fmt_deg(weather.temp_min),
+        temp_max=_fmt_deg(weather.temp_max),
         humidity=weather.humidity,
         wind_speed=weather.wind_speed,
         wind_dir=wind_dir,
@@ -227,7 +227,6 @@ def format_weekly_forecast_message(
             condition=cond,
             temp_max=_fmt_deg(item.temp_max),
             temp_min=_fmt_deg(item.temp_min),
-            wind=f"{item.wind_speed_max:.1f}",
             precip=precip,
         )
 
@@ -260,25 +259,28 @@ def format_digest_message(
         if other_district_name
         else ""
     )
-    key = "digest_message_weather_home" if is_home else "digest_message_weather"
     if weather is not None:
+        key = "digest_message_weather_home" if is_home else "digest_message_weather"
         weather_desc = weather_condition_label(lang, weather.weather_code)
         return t(
             lang,
             key,
             district=district_name,
             weather_emoji=weather.emoji,
-            temp=f"{weather.temp:+0.1f}",
+            temp=f"{weather.temp:+0.1f}".replace("+0.", "0.").replace("-0.", "-0."),
             weather_desc=weather_desc,
+            temp_min=_fmt_deg(weather.temp_min),
+            temp_max=_fmt_deg(weather.temp_max),
             emoji=LEVEL_EMOJI[level],
             level=level_label(lang, level),
             aqi=aqi,
             advice=advice_for(lang, level),
+            weather_tip=smart_weather_tip(lang, weather),
             switch_hint=switch_hint,
         )
     return t(
         lang,
-        "digest_message_weather_home" if is_home else "digest_message",
+        "digest_message_home" if is_home else "digest_message",
         district=district_name,
         aqi=aqi,
         emoji=LEVEL_EMOJI[level],

@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.bot.helpers import safe_delete_message
 from app.bot.keyboards import (
+    cancel_loc_kb,
     district_prompt_kb,
     districts_kb,
     main_menu_kb,
@@ -60,9 +61,11 @@ async def my_district(message: Message, state: FSMContext, user: User, lang: str
 
 @router.message(F.text.in_(all_translations("btn_choose_list")))
 async def choose_from_list(
-    message: Message, state: FSMContext, lang: str
+    message: Message, state: FSMContext, session: AsyncSession, lang: str
 ) -> None:
-    await start_city_search(message, state, lang)
+    await safe_delete_message(message)
+    await state.clear()
+    await send_district_list(message, session, lang, mode="set", group="city")
 
 
 @router.message(F.text.in_(all_translations("btn_search_city")))
@@ -71,7 +74,10 @@ async def start_city_search(message: Message, state: FSMContext, lang: str) -> N
     """Shahar yoki tuman qidirishni boshlash."""
     await safe_delete_message(message)
     await state.set_state(LocationSearchForm.waiting_for_query)
-    prompt_msg = await message.answer(t(lang, "ask_search_city"))
+    prompt_msg = await message.answer(
+        t(lang, "ask_search_city"),
+        reply_markup=cancel_loc_kb(lang),
+    )
     await state.update_data(prompt_msg_id=prompt_msg.message_id)
 
 
@@ -98,7 +104,11 @@ async def process_city_search(
 
     results = await search_locations(query, settings.owm_api_key, limit=5)
     if not results:
-        await message.answer(t(lang, "search_not_found"))
+        prompt_msg = await message.answer(
+            t(lang, "search_not_found"),
+            reply_markup=cancel_loc_kb(lang),
+        )
+        await state.update_data(prompt_msg_id=prompt_msg.message_id)
         return
 
     # FSM ma'lumotlariga saqlab turamiz

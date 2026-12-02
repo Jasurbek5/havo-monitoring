@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.db.seed import seed_districts
 from app.models import Base, User, UserLocation
+from app.services.complaints import ensure_default_templates
 
 
 async def init_lite_db(engine: AsyncEngine, factory: async_sessionmaker[AsyncSession]) -> None:
@@ -91,6 +92,7 @@ async def init_lite_db(engine: AsyncEngine, factory: async_sessionmaker[AsyncSes
 
     async with factory() as session:
         await seed_districts(session)
+        await ensure_default_templates(session)
         # Oldingi deploylarda xatolik bilan NULL bo'lib qolgan foydalanuvchilarning joylashuvini tiklaymiz:
         chilonzor = await session.scalar(text("SELECT id FROM districts WHERE slug = 'chilonzor' LIMIT 1"))
         if chilonzor:

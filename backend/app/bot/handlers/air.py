@@ -10,7 +10,13 @@ from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.bot.helpers import safe_delete_message
-from app.bot.keyboards import air_kb, district_prompt_kb, today_weather_kb, weekly_weather_kb
+from app.bot.keyboards import (
+    air_kb,
+    cancel_loc_kb,
+    district_prompt_kb,
+    today_weather_kb,
+    weekly_weather_kb,
+)
 from app.bot.states import LocationSearchForm
 from app.config import Settings
 from app.core.i18n import all_translations, t
@@ -157,6 +163,14 @@ AIR_BUTTONS = all_translations("btn_air") | {"🌫 Havo sifati", "🌫 Каче�
 WEATHER_BUTTONS = all_translations("btn_weather") | {"🌤 Ob-havo", "🌤 Погода", "🌤 Weather", "🌤 To'liq ob-havo"}
 
 
+async def _send_typing(message: Message) -> None:
+    if message.bot:
+        try:
+            await message.bot.send_chat_action(message.chat.id, "typing")
+        except Exception:
+            pass
+
+
 @router.message(F.text.in_(AIR_BUTTONS))
 async def show_air(
     message: Message,
@@ -175,6 +189,7 @@ async def show_air(
     if district is None:
         await message.answer(t(lang, "need_district"), reply_markup=district_prompt_kb(lang))
         return
+    await _send_typing(message)
     switch_district, is_home = get_switch_context(user, district.id)
     text = await build_air_text(session, redis, provider, settings, district, lang, user=user)
     await message.answer(
@@ -205,6 +220,7 @@ async def show_today_weather(
     if district is None:
         await message.answer(t(lang, "need_district"), reply_markup=district_prompt_kb(lang))
         return
+    await _send_typing(message)
     switch_district, is_home = get_switch_context(user, district.id)
     text = await build_today_weather_text(redis, settings, district, lang, user=user)
     await message.answer(
@@ -234,10 +250,10 @@ async def refresh_air(
     user: User,
     lang: str,
 ) -> None:
-    await call.answer()
     district_id = int((call.data or "").rsplit(":", 1)[1])
     district = await get_district(session, district_id)
     if district is None or not isinstance(call.message, Message):
+        await call.answer()
         return
 
     switch_district, is_home = get_switch_context(user, district.id)
@@ -253,8 +269,11 @@ async def refresh_air(
                 web_app_url=settings.miniapp_url or None,
             ),
         )
+        await call.answer(t(lang, "toast_updated"))
     except TelegramBadRequest as exc:
-        if "message is not modified" not in str(exc):
+        if "message is not modified" in str(exc):
+            await call.answer(t(lang, "air_not_updated"))
+        else:
             raise
 
 
@@ -269,10 +288,10 @@ async def switch_air_district(
     lang: str,
 ) -> None:
     """Uy va oxirgi tanlangan boshqa hudud o'rtasida 1 bosishda tezkor o'tish."""
-    await call.answer()
     district_id = int((call.data or "").rsplit(":", 1)[1])
     district = await get_district(session, district_id)
     if district is None or not isinstance(call.message, Message):
+        await call.answer()
         return
 
     switch_district, is_home = get_switch_context(user, district.id)
@@ -288,8 +307,11 @@ async def switch_air_district(
                 web_app_url=settings.miniapp_url or None,
             ),
         )
+        await call.answer(t(lang, "toast_updated"))
     except TelegramBadRequest as exc:
-        if "message is not modified" not in str(exc):
+        if "message is not modified" in str(exc):
+            await call.answer(t(lang, "air_not_updated"))
+        else:
             raise
 
 
@@ -303,10 +325,10 @@ async def view_today_weather(
     lang: str,
 ) -> None:
     """Bugungi to'liq ob-havoga o'tish yoki yangilash."""
-    await call.answer()
     district_id = int((call.data or "").rsplit(":", 1)[1])
     district = await get_district(session, district_id)
     if district is None or not isinstance(call.message, Message):
+        await call.answer()
         return
 
     switch_district, is_home = get_switch_context(user, district.id)
@@ -322,8 +344,11 @@ async def view_today_weather(
                 web_app_url=settings.miniapp_url or None,
             ),
         )
+        await call.answer(t(lang, "toast_updated"))
     except TelegramBadRequest as exc:
-        if "message is not modified" not in str(exc):
+        if "message is not modified" in str(exc):
+            await call.answer(t(lang, "air_not_updated"))
+        else:
             raise
 
 
@@ -337,10 +362,10 @@ async def view_weekly_weather(
     lang: str,
 ) -> None:
     """7 kunlik haftalik prognozga o'tish yoki yangilash."""
-    await call.answer()
     district_id = int((call.data or "").rsplit(":", 1)[1])
     district = await get_district(session, district_id)
     if district is None or not isinstance(call.message, Message):
+        await call.answer()
         return
 
     switch_district, is_home = get_switch_context(user, district.id)
@@ -356,8 +381,11 @@ async def view_weekly_weather(
                 web_app_url=settings.miniapp_url or None,
             ),
         )
+        await call.answer(t(lang, "toast_updated"))
     except TelegramBadRequest as exc:
-        if "message is not modified" not in str(exc):
+        if "message is not modified" in str(exc):
+            await call.answer(t(lang, "air_not_updated"))
+        else:
             raise
 
 
@@ -367,7 +395,10 @@ async def search_other_district(call: CallbackQuery, state: FSMContext, lang: st
     if not isinstance(call.message, Message):
         return
     await state.set_state(LocationSearchForm.waiting_for_query)
-    prompt_msg = await call.message.answer(t(lang, "ask_search_city"))
+    prompt_msg = await call.message.answer(
+        t(lang, "ask_search_city"),
+        reply_markup=cancel_loc_kb(lang),
+    )
     await state.update_data(prompt_msg_id=prompt_msg.message_id)
 
 
